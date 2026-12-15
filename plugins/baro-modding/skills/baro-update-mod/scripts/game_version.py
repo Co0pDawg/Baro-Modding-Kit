@@ -102,7 +102,19 @@ def changes(old, new):
     return out
 
 
+def use_utf8_output():
+    """Make stdout and stderr UTF-8, so names and paths in any language print when piped."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv=None):
+    use_utf8_output()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("game_dir", nargs="?", default=os.environ.get("BAROTRAUMA_DIR"),
                         help="Barotrauma folder (default: BAROTRAUMA_DIR)")

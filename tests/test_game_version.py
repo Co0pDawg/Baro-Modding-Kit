@@ -23,7 +23,7 @@ def _game(root: Path, vanilla: str = "1.2.3.4", dlc: str = "1.0", luacs: str | N
     if luacs is None:
         marker.unlink(missing_ok=True)
     else:
-        marker.write_text("﻿" + luacs + "\n", encoding="utf-8")
+        marker.write_text("\ufeff" + luacs + "\n", encoding="utf-8")
     return root
 
 

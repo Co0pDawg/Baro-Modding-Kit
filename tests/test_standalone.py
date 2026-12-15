@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,9 +20,11 @@ def _copy(skill: str, tmp_path: Path) -> Path:
 
 
 def _run(script: Path, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if k != "BAROTRAUMA_DIR"}
     return subprocess.run(
         [sys.executable, "-I", str(script), *args],
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         timeout=120,

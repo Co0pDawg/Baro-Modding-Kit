@@ -6,7 +6,12 @@ Subcommands:
   check SUB [--game DIR] [--mod DIR ...] [--prefabs FILE]
                                  Check IDs, references, wires, pin limits, power links,
                                  valve links and circuit boxes against the game's prefabs.
-  diff BEFORE AFTER              Print what changed: items, attributes, connections, links, boxes.
+                                 --mod: a mod whose items the sub uses (it must be named in
+                                 requiredcontentpackages by its name or an altname).
+                                 --prefabs: a cache, reused while the game folder and version match.
+  diff BEFORE AFTER              Print every difference: entities added, removed or moved, settings,
+                                 connections, links, redrawn wires, circuit boxes, and anything else.
+                                 Entities are matched by content, so renumbered IDs are not a change.
   channels SUB                   List the long diagonal wires.
   route IN [-o OUT]              Redraw the long diagonal wires as right-angle paths along
                                  the sub's own wire channels.
@@ -45,6 +50,51 @@ class _Parser(argparse.ArgumentParser):
         raise SystemExit(2)
 
 
+class InputError(Exception):
+    """Raised when an input file is not submarine XML."""
+
+
+def use_utf8_output() -> None:
+    """Make stdout and stderr UTF-8, so labels and paths in any language print when piped."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (ValueError, OSError):
+                pass
+
+
+def _read_sub_xml(path: Path | str) -> str:
+    """Read a `.sub` or `.xml` and make sure it is a parsable `<Submarine>` document.
+
+    Raises:
+        InputError: If the file is empty, not XML, or not a submarine.
+    """
+    text = subfile.read_sub_or_xml(path)
+    if not text.strip("\ufeff \t\r\n"):
+        raise InputError(f"{path} is empty")
+    try:
+        root = ET.fromstring(text.lstrip("\ufeff"))
+    except ET.ParseError as err:
+        raise InputError(f"{path} is not well-formed XML: {err}") from err
+    if root.tag != "Submarine":
+        raise InputError(f"{path} is not a submarine: its root element is <{root.tag}>")
+    return text
+
+
+def _require_saved_layout(path: Path | str, text: str) -> None:
+    """Refuse XML whose top-level items the text tools cannot see (not laid out as the game saves)."""
+    root = ET.fromstring(text.lstrip("\ufeff"))
+    expected = sum(1 for e in root if e.tag == "Item")
+    found = len(wire_channels.main_sub_blocks(text))
+    if found != expected:
+        raise InputError(
+            f"{path}: found {found} of {expected} items; channels and route need the layout the game "
+            "saves (one top-level element per line, indented two spaces)"
+        )
+
+
 def _write(path: Path, payload: bytes, force: bool) -> None:
     """Write a user's file with `subfile.write_user_file` and report where it went."""
     backup = subfile.write_user_file(path, payload, force=force)
@@ -65,6 +115,7 @@ def cmd_unpack(args: argparse.Namespace) -> int:
     src = Path(args.input)
     out = Path(args.output) if args.output else src.with_suffix(".xml")
     text = subfile.read_sub(src)
+    _read_sub_xml(src)
     _write(out, text.encode("utf-8"), args.force)
     return 0
 
@@ -73,12 +124,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
     """Compress XML text into a `.sub`, refusing XML that does not parse."""
     src = Path(args.input)
     out = Path(args.output) if args.output else src.with_suffix(".sub")
-    text = subfile.read_sub_or_xml(src)
-    try:
-        ET.fromstring(text.lstrip("﻿"))
-    except ET.ParseError as err:
-        print(f"error: {src} is not well-formed XML: {err}", file=sys.stderr)
-        return 2
+    text = _read_sub_xml(src)
     _write(out, subfile.encode_sub_bytes(text), args.force)
     return 0
 
@@ -86,7 +132,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
 def cmd_check(args: argparse.Namespace) -> int:
     """Run every integrity check and print one FAIL line per problem."""
     target = Path(args.sub)
-    text = subfile.read_sub_or_xml(target)
+    text = _read_sub_xml(target)
     try:
         prefabs = check.load_prefabs(args.prefabs, args.game)
         mod_items = check.load_mod_items(args.mod or [], prefabs)
@@ -104,15 +150,16 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def cmd_diff(args: argparse.Namespace) -> int:
     """Print the change graph between two subs."""
-    before = subfile.read_sub_or_xml(args.before)
-    after = subfile.read_sub_or_xml(args.after)
+    before = _read_sub_xml(args.before)
+    after = _read_sub_xml(args.after)
     print(changegraph.format_changegraph(changegraph.compute_changegraph(before, after)))
     return 0
 
 
 def cmd_channels(args: argparse.Namespace) -> int:
     """List the main sub's long diagonal wires."""
-    text = subfile.read_sub_or_xml(args.sub)
+    text = _read_sub_xml(args.sub)
+    _require_saved_layout(args.sub, text)
     blocks = wire_channels.main_sub_blocks(text)
     selected = wire_channels.select_wires(blocks)
     _, ends = wire_channels.build_wire_index(blocks)
@@ -134,7 +181,8 @@ def cmd_route(args: argparse.Namespace) -> int:
     """Reroute the long diagonal wires and write the result."""
     src = Path(args.input)
     out = Path(args.output) if args.output else src
-    text = subfile.read_sub_or_xml(src)
+    text = _read_sub_xml(src)
+    _require_saved_layout(src, text)
     new_text, ids = wire_channels.reroute(text)
     _write(out, _encode_like(out, new_text), args.force)
     print(f"Rerouted {len(ids)} wire(s): {', '.join(f'#{i}' for i in ids)}")
@@ -166,7 +214,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("sub")
     p.add_argument("--game", help="Barotrauma folder (default: BAROTRAUMA_DIR)")
     p.add_argument("--mod", action="append", help="a mod folder whose items the sub uses (repeatable)")
-    p.add_argument("--prefabs", help="prefab cache JSON: read if it exists, else written after the scan")
+    p.add_argument("--prefabs", help="prefab cache JSON: reused while the game folder and version match, else rebuilt")
     p.set_defaults(func=cmd_check)
 
     p = commands.add_parser("diff", help="compare two subs")
@@ -195,10 +243,11 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         The process exit code.
     """
+    use_utf8_output()
     args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))
-    except (subfile.SubfileError, XmlEditError, ET.ParseError) as err:
+    except (subfile.SubfileError, XmlEditError, ET.ParseError, InputError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
 

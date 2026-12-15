@@ -32,14 +32,15 @@ LEGACY_ITEM_PREFIX = "legacyitem_"
 # loaded prefab map. Empty today because legacy items resolve via `ItemPrefab.cs:1172-1190`.
 ALLOWED_UNKNOWN_WIRED_IDENTIFIERS: frozenset[str] = frozenset()
 # Items from mods (absent from the game's own prefabs) map, by lowercase
-# identifier, to `(package name, {pin_name: [kind, maxwires]})`; `load_mod_items`
-# builds it from the mod folders the user names. Such an item passes only when
-# its sub's `requiredcontentpackages` names that package; the game splits that
-# attribute on ',' and trims each name (`SubmarineInfo.cs:592`,
-# `XMLExtensions.cs:316-333`) and matches names case-insensitively
+# identifier, to `(package names, {pin_name: [kind, maxwires]})`, the names being
+# the package `name` then its `altnames`; `load_mod_items` builds it from the mod
+# folders the user names. Such an item passes only when its sub's
+# `requiredcontentpackages` names that package by any of those names; the game
+# splits that attribute on ',' and trims each name (`SubmarineInfo.cs:592`,
+# `XMLExtensions.cs:316-333`) and matches a name or altname case-insensitively
 # (`ContentPackage.cs:546-547`, `Identifier.cs:87-88`). Its pins get the same
 # name, kind and wire-limit checks as a game item's.
-ModItems = Mapping[str, tuple[str, dict[str, list[object]]]]
+ModItems = Mapping[str, tuple[tuple[str, ...], dict[str, list[object]]]]
 
 
 def load_prefabs(
@@ -62,7 +63,7 @@ def load_prefabs(
 def load_mod_items(
     mod_dirs: Iterable[Path | str],
     prefabs: Mapping[str, dict[str, object]] | None = None,
-) -> dict[str, tuple[str, dict[str, list[object]]]]:
+) -> dict[str, tuple[tuple[str, ...], dict[str, list[object]]]]:
     """Load the wired-item pins of each mod folder, keyed by lowercase identifier.
 
     An item with no pins of its own takes them from its `variantof` chain, which
@@ -73,9 +74,10 @@ def load_mod_items(
         prefabs: The game's prefabs, for `variantof` parents outside the mods.
 
     Returns:
-        `{identifier: (package name, pins)}`; a later folder wins on a clash.
+        `{identifier: (package names, pins)}`: the names are the package `name`
+        then its `altnames`; a later folder wins on a clash.
     """
-    packages: dict[str, str] = {}
+    packages: dict[str, tuple[str, ...]] = {}
     merged: dict[str, dict[str, object]] = dict(prefabs or {})
     for mod_dir in mod_dirs:
         package, prefab_map = subnet.mod_prefabs(mod_dir)
@@ -694,13 +696,14 @@ def _check_tree(
             pins = _resolve_prefab_pins(idf, prefab_map)
             cp = item.find("ConnectionPanel")
             if pins is None and idf.lower() in mod_items:
-                package, pins = mod_items[idf.lower()]
-                if package.lower() in sub_packages:
+                names, pins = mod_items[idf.lower()]
+                if any(n.lower() in sub_packages for n in names):
                     mod_item_count += 1
                 else:
+                    alt = f" (or {', '.join(repr(n) for n in names[1:])})" if names[1:] else ""
                     failures.append(
                         f"mod item #{item.get('ID')} {idf} needs content package "
-                        f"{package!r} in requiredcontentpackages"
+                        f"{names[0]!r}{alt} in requiredcontentpackages"
                     )
             if pins is None:
                 is_wired = cp is not None and any(

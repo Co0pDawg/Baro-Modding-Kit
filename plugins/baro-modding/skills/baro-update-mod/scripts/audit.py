@@ -13,10 +13,15 @@ DLC/*/filelist.xml packages, then reports what is broken or stale:
 
 Barotrauma tag and attribute names are case-insensitive, so they are compared lowercased.
 
-Usage: python -I audit.py ["<Barotrauma folder>"] --mod <mod folder> [--out FILE [--force]]
-The game folder defaults to the BAROTRAUMA_DIR environment variable. The audit only reads; --out
-refuses to replace an existing report unless --force is given, and then keeps a backup.
-Exit codes: 0 report written, 2 usage error.
+Usage: python -I audit.py ["<Barotrauma folder>"] --mod <mod folder> [--mods-dir DIR ...]
+                          [--out FILE [--force]]
+The game folder defaults to the BAROTRAUMA_DIR environment variable. Only .xml entries of the
+mod's filelist are read as XML; other listed files (.sub, .png, ...) are only checked to exist.
+A %ModDir:Other Package% path is looked up in the game's DLC, LocalMods and Mods folders, the
+Workshop install folder (WorkshopMods/Installed under the game's user data folder), and each
+--mods-dir (a folder of mod folders, or one mod folder). The audit only reads; --out refuses to
+replace an existing report unless --force is given, and then keeps a backup.
+Exit codes: 0 report written, 2 usage error or a mod filelist.xml that is not well-formed XML.
 """
 import argparse
 import datetime
@@ -423,7 +428,7 @@ def diff_elements(mod, game, path, out):
 
 # --- the audit ---
 
-def audit(game_dir, mod_dir):
+def audit(game_dir, mod_dir, mods_dirs=()):
     idx = Index()
     mod_filelist = os.path.join(mod_dir, "filelist.xml")
     mod_entries = package_entries(mod_filelist, mod_dir, game_dir, mod_dir)
@@ -438,6 +443,8 @@ def audit(game_dir, mod_dir):
         elif path is None:
             idx.errors.append(f"{display}: listed in mod filelist but not found")
             root = None
+        elif not path.lower().endswith(".xml"):
+            continue  # a .sub, image or other non-XML file: it only has to exist
         else:
             try:
                 root = ET.parse(path).getroot()
@@ -547,7 +554,7 @@ def audit(game_dir, mod_dir):
     r["c_overrides"] = overrides
 
     # d: paths
-    packages = installed_packages(game_dir)
+    packages = installed_packages(game_dir, mods_dirs)
     broken, case = [], []
     for display, path, root in mod_roots:
         owners = {id(el): ident for ident, el, _ in defs_of_root(root)}
@@ -587,11 +594,54 @@ def audit(game_dir, mod_dir):
     return r
 
 
-def installed_packages(game_dir):
-    """Map lowercased package name (and altnames) -> folder, for game_dir/DLC, LocalMods and Mods."""
-    found = {}
-    for pattern in ("DLC", "LocalMods", "Mods"):
-        for filelist in sorted(glob.glob(os.path.join(game_dir, pattern, "*", "filelist.xml"))):
+def default_workshop_dirs():
+    """The game's Workshop install folder on this platform, as a one-item list (or empty).
+
+    The game keeps Workshop mods in WorkshopMods/Installed under SaveUtil.DefaultSaveFolder
+    (ContentPackage.cs:309-312), which is LocalApplicationData/Daedalic Entertainment GmbH/
+    Barotrauma (SaveUtil.cs:84-90): %LOCALAPPDATA% on Windows, ~/.local/share on Linux,
+    ~/Library/Application Support on macOS. On Linux .NET maps LocalApplicationData to
+    $XDG_DATA_HOME when that is set (a .NET runtime rule, not in the game's code), so it is
+    used first.
+    """
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA", "")
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    if not base:
+        return []
+    return [os.path.join(base, "Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed")]
+
+
+def _shown(path):
+    """A folder for the report, with the home folder written as ~."""
+    home = os.path.expanduser("~")
+    full = os.path.abspath(path)
+    if home and os.path.normcase(full).startswith(os.path.normcase(home) + os.sep):
+        full = "~" + full[len(home):]
+    return full.replace("\\", "/")
+
+
+class Packages(dict):
+    """Lowercased package name (and altnames) -> folder; `searched` lists the folders looked in."""
+
+    def __init__(self, searched):
+        super().__init__()
+        self.searched = searched
+
+
+def installed_packages(game_dir, mods_dirs=()):
+    """Find installed packages in game_dir/DLC, LocalMods and Mods, the Workshop folder and mods_dirs."""
+    game_folders = [os.path.join(game_dir, d) for d in ("DLC", "LocalMods", "Mods")]
+    others = default_workshop_dirs() + list(mods_dirs)
+    found = Packages([f"<game>/{d}" for d in ("DLC", "LocalMods", "Mods")] + [_shown(f) for f in others])
+    folders = game_folders + others
+    for folder in folders:
+        filelists = sorted(glob.glob(os.path.join(glob.escape(folder), "*", "filelist.xml")))
+        own = os.path.join(folder, "filelist.xml")
+        for filelist in ([own] if os.path.isfile(own) else []) + filelists:
             try:
                 root = ET.parse(filelist).getroot()
             except ET.ParseError:
@@ -611,7 +661,8 @@ def resolve_asset(value, xml_path, mod_dir, game_dir, dlc_dirs, packages=None):
         name = v[len("%moddir:"):end]
         pkg_dir = (packages or {}).get(name.strip().lower())
         if pkg_dir is None:
-            return "missing", f"refers to another package '{name}', not installed"
+            searched = "; ".join(getattr(packages, "searched", []))
+            return "missing", f"refers to another package '{name}', not installed (searched: {searched})"
         found, exact = find_ci(pkg_dir, v[end + 1:].lstrip("/"))
         if found and os.path.isfile(found):
             return ("ok", "") if exact else ("case", f"on disk as {os.path.relpath(found, pkg_dir).replace(os.sep, '/')}")
@@ -732,11 +783,25 @@ def write_report(path, text, force=False):
         raise
 
 
+def use_utf8_output():
+    """Make stdout and stderr UTF-8, so names and paths in any language print when piped."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv=None):
+    use_utf8_output()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("game_dir", nargs="?", default=os.environ.get("BAROTRAUMA_DIR"),
                         help="Barotrauma folder (default: BAROTRAUMA_DIR)")
     parser.add_argument("--mod", required=True, help="mod folder, the one holding filelist.xml")
+    parser.add_argument("--mods-dir", action="append", default=[],
+                        help="another folder of installed mods for %%ModDir:Name%% paths (repeatable)")
     parser.add_argument("--out", help="write the markdown report here (default: stdout)")
     parser.add_argument("--force", action="store_true", help="replace an existing --out file (keeps a backup)")
     args = parser.parse_args(argv)
@@ -748,7 +813,12 @@ def main(argv=None):
         parser.error(f"no filelist.xml under {args.mod}")
     if args.out and os.path.exists(args.out) and not args.force:
         parser.error(f"{args.out} exists; pass --force to replace it (a backup is kept)")
-    report = render(audit(args.game_dir, args.mod))
+    try:
+        ET.parse(os.path.join(args.mod, "filelist.xml"))
+    except ET.ParseError as ex:
+        print(f"error: {os.path.join(args.mod, 'filelist.xml')} is not well-formed XML: {ex}", file=sys.stderr)
+        return 2
+    report = render(audit(args.game_dir, args.mod, args.mods_dir))
     if args.out:
         write_report(args.out, report, args.force)
         print(f"Wrote {args.out}")

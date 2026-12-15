@@ -143,4 +143,4 @@ def edit(xml_text: str, old: str, new: str) -> str:
 def with_crlf(xml_text: str, bom: bool = True) -> str:
     """Return the text with CRLF line endings and, by default, a leading BOM."""
     text = xml_text.replace("\n", "\r\n")
-    return ("﻿" + text) if bom else text
+    return ("\ufeff" + text) if bom else text

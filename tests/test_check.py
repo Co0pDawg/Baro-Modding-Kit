@@ -104,6 +104,20 @@ def test_power_link_input_to_input_fails_without_junction_box() -> None:
     assert failures_of(tagged) == []
 
 
+@pytest.mark.parametrize("tag", ["junctionbox", "dock", "Light, Dock"])
+@pytest.mark.parametrize(("identifier", "item_id"), [("battery", "1"), ("lamp", "2")])
+def test_power_link_input_to_input_passes_with_a_tagged_end(tag: str, identifier: str, item_id: str) -> None:
+    mutant = edit(
+        CLEAN_SUB,
+        '<output name="power_out">\n        <link w="10" />\n      </output>',
+        '<output name="power_out" />',
+    )
+    mutant = edit(mutant, '<input name="power_in" />', '<input name="power_in">\n        <link w="10" />\n      </input>')
+    # The wire's ends are battery (#1) then lamp (#2); the tag on either one exempts it.
+    tagged = edit(mutant, f'<Item identifier="{identifier}" ID="{item_id}"', f'<Item identifier="{identifier}" tags="{tag}" ID="{item_id}"')
+    assert failures_of(tagged) == []
+
+
 def test_power_to_signal_wire_fails() -> None:
     mutant = edit(
         CLEAN_SUB,
@@ -176,10 +190,11 @@ def test_parse_error_is_reported() -> None:
     assert check.check_xml("<Submarine>", prefabs=PREFABS)[0][0].startswith("XML parse error:")
 
 
-def _write_mod(folder: Path, name: str) -> None:
+def _write_mod(folder: Path, name: str, altnames: str | None = None) -> None:
     (folder / "Items").mkdir(parents=True)
+    alt = "" if altnames is None else f' altnames="{altnames}"'
     (folder / "filelist.xml").write_text(
-        f'<contentpackage name="{name}">\n  <Item file="%ModDir%/Items/items.xml" />\n</contentpackage>',
+        f'<contentpackage name="{name}"{alt}>\n  <Item file="%ModDir%/Items/items.xml" />\n</contentpackage>',
         encoding="utf-8",
     )
     (folder / "Items" / "items.xml").write_text(
@@ -192,7 +207,7 @@ def _write_mod(folder: Path, name: str) -> None:
 def test_mod_item_needs_its_package(tmp_path: Path) -> None:
     _write_mod(tmp_path / "mod", "Some Mod &amp; Co")
     mod_items = check.load_mod_items([tmp_path / "mod"])
-    assert mod_items == {"modlocker": ("Some Mod & Co", {"power_in": ["input", 2]})}
+    assert mod_items == {"modlocker": (("Some Mod & Co",), {"power_in": ["input", 2]})}
     sub = edit(CLEAN_SUB, '<Item identifier="lamp" ID="2"', '<Item identifier="ModLocker" ID="2"')
     sub = edit(sub, '<input name="power">\n        <link w="10" />\n      </input>', '<input name="power_in">\n        <link w="10" />\n      </input>')
     sub = edit(sub, '<input name="toggle">\n        <link w="11" />\n      </input>', "")
@@ -208,6 +223,32 @@ def test_mod_item_needs_its_package(tmp_path: Path) -> None:
     assert failures_of(required) == ["unknown prefab for wired item #2 ModLocker"]
 
 
+def _mod_locker_sub(required: str) -> str:
+    sub = edit(CLEAN_SUB, '<Item identifier="lamp" ID="2"', '<Item identifier="ModLocker" ID="2"')
+    sub = edit(sub, '<input name="power">\n        <link w="10" />\n      </input>', '<input name="power_in">\n        <link w="10" />\n      </input>')
+    sub = edit(sub, '<input name="toggle">\n        <link w="11" />\n      </input>', "")
+    sub = edit(sub, '<link w="11" />', "")
+    sub = edit(sub, '  <Item identifier="bluewire" ID="11" rect="208,-8,42,16">\n    <Wire nodes="208;-8;108;-8" />\n  </Item>\n', "")
+    return edit(sub, 'requiredcontentpackages="Vanilla"', f'requiredcontentpackages="{required}"')
+
+
+def test_mod_item_package_may_be_named_by_an_altname(tmp_path: Path) -> None:
+    _write_mod(tmp_path / "mod", "Lockers Updated", altnames="Lockers, Old Lockers")
+    mod_items = check.load_mod_items([tmp_path / "mod"])
+    assert mod_items["modlocker"][0] == ("Lockers Updated", "Lockers", "Old Lockers")
+    for required in ("Vanilla, Lockers Updated", "Vanilla,old lockers", "Lockers"):
+        assert failures_of(_mod_locker_sub(required), mod_items=mod_items) == [], required
+    assert failures_of(_mod_locker_sub("Vanilla, Lockers Classic"), mod_items=mod_items) == [
+        "mod item #2 ModLocker needs content package 'Lockers Updated' (or 'Lockers', 'Old Lockers') "
+        "in requiredcontentpackages"
+    ]
+
+
+def test_mod_package_without_a_name_takes_its_first_altname(tmp_path: Path) -> None:
+    _write_mod(tmp_path / "mod", "", altnames=" Lockers , Old Lockers")
+    assert check.load_mod_items([tmp_path / "mod"])["modlocker"][0] == ("Lockers", "Old Lockers")
+
+
 def test_mod_variant_of_a_game_item_takes_its_pins(tmp_path: Path) -> None:
     folder = tmp_path / "mod"
     (folder / "Items").mkdir(parents=True)
@@ -220,14 +261,23 @@ def test_mod_variant_of_a_game_item_takes_its_pins(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     mod_items = check.load_mod_items([folder], PREFABS)
-    assert mod_items == {"bigbattery": ("Big Batteries", PREFABS["battery"]["pins"])}
+    assert mod_items == {"bigbattery": (("Big Batteries",), PREFABS["battery"]["pins"])}
     sub = edit(CLEAN_SUB, '<Item identifier="battery" ID="1"', '<Item identifier="BigBattery" ID="1"')
     sub = edit(sub, 'requiredcontentpackages="Vanilla"', 'requiredcontentpackages="Vanilla,Big Batteries"')
     assert failures_of(sub, mod_items=mod_items) == []
 
 
-def test_prefab_scan_reads_maxwires_and_writes_a_cache(tmp_path: Path) -> None:
+def _vanilla(game: Path, version: str) -> None:
+    (game / "Content" / "ContentPackages").mkdir(parents=True, exist_ok=True)
+    (game / "Content" / "ContentPackages" / "Vanilla.xml").write_text(
+        f'<contentpackage name="Vanilla" gameversion="{version}" />', encoding="utf-8"
+    )
+
+
+def test_prefab_scan_reads_maxwires_and_writes_a_cache(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("BAROTRAUMA_DIR", raising=False)
     game = tmp_path / "game"
+    _vanilla(game, "1.0.0.0")
     (game / "Content" / "Items").mkdir(parents=True)
     (game / "Content" / "Items" / "a.xml").write_text(
         '<Items><Item identifier="Relay" tags="logic"><Sprite texture="r.png" /><ConnectionPanel>'
@@ -241,8 +291,30 @@ def test_prefab_scan_reads_maxwires_and_writes_a_cache(tmp_path: Path) -> None:
     assert found["relay"]["pins"] == {"power_in": ["input", 5], "power_out": ["output", 1]}
     assert found["relaybig"]["variantof"] == "relay"
     assert cache.exists()
-    assert check.load_prefabs(cache, tmp_path / "nowhere") == found
+    assert check.load_prefabs(cache) == found  # no game folder named: the cache is used as it is
     assert check._resolve_prefab_pins("RelayBig", found) == found["relay"]["pins"]
+
+
+def test_prefab_cache_is_rebuilt_when_the_game_changes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("BAROTRAUMA_DIR", raising=False)
+    game = tmp_path / "game"
+    _vanilla(game, "1.0.0.0")
+    items = game / "Content" / "Items" / "a.xml"
+    items.parent.mkdir(parents=True)
+    items.write_text('<Items><Item identifier="lamp"><Sprite texture="l.png" /><ConnectionPanel><input name="power" /></ConnectionPanel></Item></Items>', encoding="utf-8")
+    cache = tmp_path / "prefabs.json"
+    assert set(check.load_prefabs(cache, game)) == {"lamp"}
+    items.write_text('<Items><Item identifier="lamp2"><Sprite texture="l.png" /><ConnectionPanel><input name="power" /></ConnectionPanel></Item></Items>', encoding="utf-8")
+    assert set(check.load_prefabs(cache, game)) == {"lamp"}  # same folder and version: cached
+    _vanilla(game, "1.1.0.0")
+    assert set(check.load_prefabs(cache, game)) == {"lamp2"}  # new version: rebuilt
+    other = tmp_path / "other"
+    _vanilla(other, "1.1.0.0")
+    (other / "Content" / "Items").mkdir(parents=True)
+    (other / "Content" / "Items" / "b.xml").write_text('<Items><Item identifier="lamp3"><Sprite texture="l.png" /></Item></Items>', encoding="utf-8")
+    assert set(check.load_prefabs(cache, other)) == {"lamp3"}  # other folder: rebuilt
+    with pytest.raises(RuntimeError, match="does not exist"):
+        check.load_prefabs(cache, tmp_path / "nowhere")
 
 
 def test_prefab_scan_needs_a_game_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
