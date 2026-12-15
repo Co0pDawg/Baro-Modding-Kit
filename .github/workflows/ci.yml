@@ -22,8 +22,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install pytest
+      - run: python -m pip install pytest pillow
       - run: python -m pytest -q tests
+
+  uploader:
+    name: Workshop uploader (.NET 8)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: plugins/baro-modding/skills/baro-workshop-publish
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Fetch Steamworks.NET (pinned SHA-256)
+        run: pwsh -NoProfile -File scripts/setup_steamworks.ps1
+      - run: dotnet build -c Release uploader/BaroWorkshopUpload.sln
+      - run: dotnet test -c Release --no-build uploader/BaroWorkshopUpload.sln
+      - run: dotnet format uploader/BaroWorkshopUpload.sln --verify-no-changes
 
   lua:
     name: Lua test skeleton (Lua 5.2)

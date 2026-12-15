@@ -8,7 +8,7 @@
     {
       "name": "baro-modding",
       "source": "./plugins/baro-modding",
-      "description": "Barotrauma modding skills: items, bot AI, LuaCs Lua, updating old mods and editing submarines."
+      "description": "Barotrauma modding skills: items, bot AI, LuaCs Lua, updating old mods, editing submarines and publishing to the Steam Workshop."
     }
   ]
 }

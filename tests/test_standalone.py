@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -61,7 +62,8 @@ def test_skill_scripts_import_nothing_from_other_skills() -> None:
         own = {p.stem for p in path.parent.glob("*.py")}
         text = path.read_text(encoding="utf-8")
         for other in names - own:
-            assert f"import {other}" not in text and f"from {other} " not in text, (path, other)
+            # Whole module names only: `import subprocess` is not an import of `sub`.
+            assert not re.search(rf"^\s*(?:import|from) {re.escape(other)}\b", text, re.MULTILINE), (path, other)
 
 
 @pytest.mark.skipif(LUA is None, reason="no lua on PATH")

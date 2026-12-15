@@ -24,6 +24,8 @@ Keep the text in the repo, so it changes with the mod. Steam limits a descriptio
 
 ## Steps
 
+To publish from the command line instead of the game's Publish tab, use the `baro-workshop-publish` skill: new items go Public by default, and `--visibility private` gives the Hidden-first flow below.
+
 1. Finish the in-game test.
 2. Publish as Hidden.
 3. The game writes a `steamworkshopid` into `filelist.xml`. Commit it. Without it the next upload creates a second Workshop item.

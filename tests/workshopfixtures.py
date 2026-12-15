@@ -1,0 +1,91 @@
+"""A throwaway Workshop layout for the publisher tests: config, text folders, LocalMods, previews."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import layout
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
+GAME_VERSION = "1.15.38.1"
+
+
+class Desk:
+    """Builds the folders publish.py reads, under one tmp root."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.text = root / "Workshop Text"
+        self.previews = root / "Workshop Previews"
+        self.shots = root / "Workshop Screenshots"
+        self.game = root / "Barotrauma"
+        self.local = self.game / "LocalMods"
+        for folder in (self.text, self.previews, self.shots, self.local):
+            folder.mkdir(parents=True, exist_ok=True)
+        (self.game / "Barotrauma.deps.json").write_text(
+            json.dumps(
+                {
+                    "targets": {
+                        ".NETCoreApp,Version=v8.0": {f"Barotrauma/{GAME_VERSION}": {}}
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.config_path = root / "config.json"
+        self.config_path.write_text(
+            json.dumps(
+                {
+                    "gameDir": str(self.game),
+                    "localMods": str(self.local),
+                    "textRoot": str(self.text),
+                    "previewRoot": str(self.previews),
+                    "screenshotRoot": str(self.shots),
+                    "steamScreenshots": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    @property
+    def config(self) -> layout.Config:
+        """The loaded config."""
+        return layout.load_config(self.config_path)
+
+    def draft(
+        self, folder: str, name: str, body: str = "Text.\r\n", where: str = ""
+    ) -> Path:
+        """Write a CRLF draft file into textRoot/<folder>[/<where>]."""
+        path = self.text / folder / where / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body.encode("utf-8"))
+        return path
+
+    def mod(
+        self,
+        folder: str,
+        name: str,
+        version: str = "1.0.0",
+        workshop_id: str | None = None,
+        extra: str = "",
+    ) -> Path:
+        """Write a LocalMods package with a filelist.xml."""
+        path = self.local / folder
+        path.mkdir(parents=True, exist_ok=True)
+        wid = f' steamworkshopid="{workshop_id}"' if workshop_id else ""
+        (path / "filelist.xml").write_bytes(
+            (
+                '\ufeff<?xml version="1.0" encoding="utf-8"?>\r\n'
+                f'<contentpackage name="{name}" modversion="{version}" corepackage="False"{wid}{extra}>\r\n'
+                '  <Item file="%ModDir%/Items/a.xml" />\r\n'
+                "</contentpackage>\r\n"
+            ).encode()
+        )
+        return path
+
+    def preview(self, name: str, data: bytes = PNG) -> Path:
+        """Write a preview image into previewRoot."""
+        path = self.previews / name
+        path.write_bytes(data)
+        return path
