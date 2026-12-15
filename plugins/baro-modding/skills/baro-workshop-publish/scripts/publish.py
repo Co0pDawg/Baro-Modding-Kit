@@ -105,6 +105,7 @@ class Plan:
     gallery: list[Path] = field(default_factory=list)
     visibility: str | None = None
     game_version: str = ""
+    collection_id: str | None = None
     pending: bool = False
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -230,7 +231,11 @@ def plan_mod(
 ) -> Plan:
     """Resolve one selector into a Plan, collecting every problem rather than stopping at the first."""
     ov = overrides or Overrides()
-    plan = Plan(selector=selector, game_version=game_version)
+    plan = Plan(
+        selector=selector,
+        game_version=game_version,
+        collection_id=config["collectionId"],
+    )
     if game_is_running:
         plan.problems.append("Barotrauma is running: close the game before publishing")
     try:
@@ -525,6 +530,13 @@ def format_plan(plan: Plan) -> list[str]:
         )
         lines.append(f"  gallery:      {gallery} (from {plan.gallery_dir})")
         lines.append(f"  visibility:   {plan.visibility or 'unchanged'}")
+        if plan.new or plan.pending:
+            collection = (
+                f"will add to {plan.collection_id}"
+                if plan.collection_id
+                else "not configured"
+            )
+            lines.append(f"  collection:   {collection}")
     lines += [f"  warning: {w}" for w in plan.warnings]
     lines += [f"  STOP: {p}" for p in plan.problems]
     return lines
@@ -914,6 +926,37 @@ def publish_one(
             "\n".join(f"  {line}" for line in move_to_done(used, text_folder))
         ),
     )
+    if (plan.new or plan.pending) and plan.collection_id and workshop_id:
+        try:
+            col = run_uploader(
+                exe,
+                [
+                    "collection",
+                    "--id",
+                    plan.collection_id,
+                    "--add",
+                    workshop_id,
+                    "--timeout-minutes",
+                    timeout_arg,
+                ],
+            )
+        except OSError as err:
+            print(
+                f"  UPLOADED item {workshop_id}, but adding to collection "
+                f"{plan.collection_id} failed: {err}"
+            )
+        else:
+            if col.get("ok"):
+                if workshop_id in (col.get("alreadyIn") or []):
+                    print(f"  collection: already in {plan.collection_id}")
+                else:
+                    print(f"  collection: added to {plan.collection_id}")
+            else:
+                detail = col.get("error") or col
+                print(
+                    f"  UPLOADED item {workshop_id}, but adding to collection "
+                    f"{plan.collection_id} failed: {detail}"
+                )
     print(f"  published: {ITEM_URL.format(workshop_id)}")
     if live_title is not None and live_title != plan.title:
         print(

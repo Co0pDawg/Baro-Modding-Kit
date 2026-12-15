@@ -41,10 +41,17 @@ class Config(TypedDict):
     previewRoot: str
     screenshotRoot: str
     steamScreenshots: str | None
+    collectionId: str | None
+    collectionText: str | None
 
 
 class LayoutError(Exception):
     """A config, selector or layout problem that stops the command or one mod."""
+
+
+def is_workshop_id(value: str) -> bool:
+    """Return True when value is a positive 64-bit unsigned Workshop item id string."""
+    return value.isascii() and value.isdigit() and 0 < int(value) < (1 << 64)
 
 
 def default_config_path() -> Path:
@@ -77,6 +84,18 @@ def load_config(path: Path | None = None) -> Config:
     shots = data.get("steamScreenshots")
     if shots is not None and not isinstance(shots, str):
         raise LayoutError(f"{path}: steamScreenshots must be a folder path or null")
+    collection_id = data.get("collectionId")
+    if collection_id is not None and (
+        not isinstance(collection_id, str) or not is_workshop_id(collection_id)
+    ):
+        raise LayoutError(
+            f"{path}: collectionId must be a Workshop item id string or null"
+        )
+    collection_text = data.get("collectionText")
+    if collection_text is not None and (
+        not isinstance(collection_text, str) or not collection_text.strip()
+    ):
+        raise LayoutError(f"{path}: collectionText must be a file path or null")
     return Config(
         gameDir=data["gameDir"],
         localMods=data["localMods"],
@@ -84,6 +103,8 @@ def load_config(path: Path | None = None) -> Config:
         previewRoot=data["previewRoot"],
         screenshotRoot=data["screenshotRoot"],
         steamScreenshots=shots,
+        collectionId=collection_id,
+        collectionText=collection_text,
     )
 
 

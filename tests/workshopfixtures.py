@@ -84,6 +84,19 @@ class Desk:
         )
         return path
 
+    def set_collection(
+        self,
+        collection_id: str | None = None,
+        collection_text: Path | None = None,
+    ) -> None:
+        """Update collectionId and collectionText in the fixture config file."""
+        data = json.loads(self.config_path.read_text(encoding="utf-8"))
+        data["collectionId"] = collection_id
+        data["collectionText"] = (
+            str(collection_text) if collection_text is not None else None
+        )
+        self.config_path.write_text(json.dumps(data), encoding="utf-8")
+
     def preview(self, name: str, data: bytes = PNG) -> Path:
         """Write a preview image into previewRoot."""
         path = self.previews / name

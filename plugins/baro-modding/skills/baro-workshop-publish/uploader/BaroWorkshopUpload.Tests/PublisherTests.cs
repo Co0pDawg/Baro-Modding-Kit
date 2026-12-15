@@ -236,6 +236,10 @@ public sealed class PublisherTests : IDisposable
 
         public bool LocalHadIdAtSubmit { get; private set; }
 
+        public ulong UserSteamId => 76561198000000000UL;
+
+        public IReadOnlyList<ItemInfo> QueryItems(IReadOnlyList<ulong> itemIds) => [];
+
         public (ulong Id, bool NeedsLegalAgreement) CreateItem()
         {
             Calls.Add("CreateItem");
@@ -249,6 +253,8 @@ public sealed class PublisherTests : IDisposable
             OnStartUpdate?.Invoke();
             return this;
         }
+
+        public void AddDependency(ulong parentId, ulong childId) => Calls.Add($"AddDependency {parentId} {childId}");
 
         public void SetTitle(string title)
         {
@@ -307,7 +313,7 @@ public sealed class PublisherTests : IDisposable
             GalleryFiles.Add(file);
         }
 
-        public SubmitOutcome Submit(string changeNote)
+        public SubmitOutcome Submit(string? changeNote)
         {
             Calls.Add("Submit");
             ChangeNote = changeNote;

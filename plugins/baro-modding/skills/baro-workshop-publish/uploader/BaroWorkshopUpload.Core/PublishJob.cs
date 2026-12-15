@@ -144,12 +144,12 @@ public sealed class PublishJob
         return StrictUtf8.GetString(data, offset, data.Length - offset);
     }
 
-    private static void CheckText(string path, string field, int maxBytes, List<string> errors)
+    /// <summary>Validates a text file against strict UTF-8, non-empty, and Steam's byte limit; returns an error message or null.</summary>
+    public static string? ValidateTextFile(string path, string field, int maxBytes)
     {
         if (!File.Exists(path))
         {
-            errors.Add($"{field} {path} does not exist");
-            return;
+            return $"{field} {path} does not exist";
         }
 
         string text;
@@ -159,18 +159,28 @@ public sealed class PublishJob
         }
         catch (DecoderFallbackException)
         {
-            errors.Add($"{field} {path} is not UTF-8 (save it as UTF-8)");
-            return;
+            return $"{field} {path} is not UTF-8 (save it as UTF-8)";
         }
 
         int bytes = Encoding.UTF8.GetByteCount(text);
         if (string.IsNullOrWhiteSpace(text))
         {
-            errors.Add($"{field} {path} is empty");
+            return $"{field} {path} is empty";
         }
-        else if (bytes > maxBytes)
+
+        if (bytes > maxBytes)
         {
-            errors.Add($"{field} {path} is {bytes} bytes; Steam allows {maxBytes}");
+            return $"{field} {path} is {bytes} bytes; Steam allows {maxBytes}";
+        }
+
+        return null;
+    }
+
+    private static void CheckText(string path, string field, int maxBytes, List<string> errors)
+    {
+        if (ValidateTextFile(path, field, maxBytes) is string error)
+        {
+            errors.Add(error);
         }
     }
 

@@ -21,15 +21,35 @@ public sealed class ItemInfo
     public required string Metadata { get; init; }
 
     public required bool OwnedByUser { get; init; }
+
+    public string Description { get; init; } = "";
+
+    public IReadOnlyList<ulong> Children { get; init; } = [];
+
+    public string? Error { get; init; }
 }
 
 /// <summary>The JSON result of a successful check command.</summary>
-public sealed record CheckOutcome(bool Ok, string SteamId, ItemInfo? Item);
+public sealed record CheckOutcome(bool Ok, string SteamId, ItemInfo? Item, IReadOnlyList<ItemInfo> Items)
+{
+    public CheckOutcome(bool ok, string steamId, ItemInfo? item)
+        : this(ok, steamId, item, item is not null ? [item] : [])
+    {
+    }
+}
+
+/// <summary>The JSON result of a collection command.</summary>
+public sealed record CollectionOutcome(
+    bool Ok,
+    IReadOnlyList<string> Added,
+    IReadOnlyList<string> AlreadyIn,
+    bool DescriptionUpdated,
+    string? Error);
 
 /// <summary>The JSON result of a usage error or unexpected failure.</summary>
 public sealed record ErrorOutcome(bool Ok, string Error);
 
-/// <summary>Serializes uploader results to the single-line camelCase JSON contract read by publish.py.</summary>
+/// <summary>Serializes uploader results to the single-line camelCase JSON contract read by Python scripts.</summary>
 public static class ResultJson
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -38,6 +58,8 @@ public static class ResultJson
 
     public static string Serialize(CheckOutcome outcome) => JsonSerializer.Serialize(outcome, JsonOptions);
 
+    public static string Serialize(CollectionOutcome outcome) => JsonSerializer.Serialize(outcome, JsonOptions);
+
     public static string Serialize(ErrorOutcome outcome) => JsonSerializer.Serialize(outcome, JsonOptions);
 }
 
@@ -45,10 +67,17 @@ public static class ResultJson
 public abstract record CliCommand;
 
 /// <summary>Run the read-only check command.</summary>
-public sealed record CheckCommand(ulong? ItemId, TimeSpan Timeout) : CliCommand;
+public sealed record CheckCommand(IReadOnlyList<ulong> ItemIds, TimeSpan Timeout) : CliCommand;
 
 /// <summary>Run the publish command for a job JSON file.</summary>
 public sealed record PublishCommand(string JobPath, TimeSpan Timeout) : CliCommand;
+
+/// <summary>Add items to a collection and/or replace its description.</summary>
+public sealed record CollectionCommand(
+    ulong CollectionId,
+    IReadOnlyList<ulong> AddIds,
+    string? DescriptionFile,
+    TimeSpan Timeout) : CliCommand;
 
 /// <summary>Invalid command-line arguments.</summary>
 public sealed record UsageErrorCommand(string Message) : CliCommand;
@@ -58,48 +87,228 @@ public static class CommandLine
 {
     public const double DefaultTimeoutMinutes = 60;
 
-    private const string UsageText = "usage: BaroWorkshopUpload check [--item ID] | publish --job JOB.json [--timeout-minutes N]";
+    private const string UsageText =
+        "usage: BaroWorkshopUpload check [--item ID ...] | publish --job JOB.json | collection --id ID [--add ID ...] [--description-file PATH] [--timeout-minutes N]";
 
     public static CliCommand Parse(string[] args)
     {
         ArgumentNullException.ThrowIfNull(args);
-        Dictionary<string, string> options = [];
-        for (int i = 1; i + 1 < args.Length; i += 2)
+        if (args.Length == 0)
         {
-            options[args[i]] = args[i + 1];
+            return new UsageErrorCommand(UsageText);
         }
 
-        bool pairs = args.Length > 0 && (args.Length - 1) % 2 == 0;
+        return args[0] switch
+        {
+            "check" => ParseCheck(args),
+            "publish" => ParsePublish(args),
+            "collection" => ParseCollection(args),
+            _ => new UsageErrorCommand(UsageText),
+        };
+    }
+
+    private static CliCommand ParseCheck(string[] args)
+    {
+        List<ulong> items = [];
+        HashSet<ulong> seen = [];
         TimeSpan timeout = TimeSpan.FromMinutes(DefaultTimeoutMinutes);
-        if (options.TryGetValue("--timeout-minutes", out string? minutes))
+        bool hasTimeout = false;
+
+        int i = 1;
+        while (i < args.Length)
         {
-            if (!double.TryParse(minutes, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || !double.IsFinite(value) || value <= 0)
+            switch (args[i])
             {
-                return new UsageErrorCommand("--timeout-minutes needs a positive number");
-            }
-
-            timeout = TimeSpan.FromMinutes(value);
-        }
-
-        switch (pairs ? args[0] : "")
-        {
-            case "check" when options.Keys.All(k => k is "--item" or "--timeout-minutes"):
-                ulong? item = null;
-                if (options.TryGetValue("--item", out string? text))
-                {
-                    if (!ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out ulong parsed) || parsed == 0)
+                case "--item":
+                    i++;
+                    int start = i;
+                    while (i < args.Length && !args[i].StartsWith("--", StringComparison.Ordinal))
                     {
-                        return new UsageErrorCommand($"--item {text} is not a Workshop item id");
+                        if (!TryParseWorkshopId(args[i], out ulong id))
+                        {
+                            return new UsageErrorCommand($"--item {args[i]} is not a Workshop item id");
+                        }
+
+                        if (seen.Add(id))
+                        {
+                            items.Add(id);
+                        }
+
+                        i++;
                     }
 
-                    item = parsed;
-                }
+                    if (i == start)
+                    {
+                        return new UsageErrorCommand(UsageText);
+                    }
 
-                return new CheckCommand(item, timeout);
-            case "publish" when options.ContainsKey("--job") && options.Keys.All(k => k is "--job" or "--timeout-minutes"):
-                return new PublishCommand(options["--job"], timeout);
-            default:
-                return new UsageErrorCommand(UsageText);
+                    break;
+                case "--timeout-minutes":
+                    if (hasTimeout || i + 1 >= args.Length)
+                    {
+                        return new UsageErrorCommand(UsageText);
+                    }
+
+                    if (!TryParseTimeout(args[i + 1], out timeout))
+                    {
+                        return new UsageErrorCommand("--timeout-minutes needs a positive number");
+                    }
+
+                    hasTimeout = true;
+                    i += 2;
+                    break;
+                default:
+                    return new UsageErrorCommand(UsageText);
+            }
         }
+
+        return new CheckCommand(items, timeout);
+    }
+
+    private static CliCommand ParsePublish(string[] args)
+    {
+        string? jobPath = null;
+        TimeSpan timeout = TimeSpan.FromMinutes(DefaultTimeoutMinutes);
+        bool hasTimeout = false;
+
+        int i = 1;
+        while (i < args.Length)
+        {
+            switch (args[i])
+            {
+                case "--job":
+                    if (jobPath is not null || i + 1 >= args.Length)
+                    {
+                        return new UsageErrorCommand(UsageText);
+                    }
+
+                    jobPath = args[i + 1];
+                    i += 2;
+                    break;
+                case "--timeout-minutes":
+                    if (hasTimeout || i + 1 >= args.Length)
+                    {
+                        return new UsageErrorCommand(UsageText);
+                    }
+
+                    if (!TryParseTimeout(args[i + 1], out timeout))
+                    {
+                        return new UsageErrorCommand("--timeout-minutes needs a positive number");
+                    }
+
+                    hasTimeout = true;
+                    i += 2;
+                    break;
+                default:
+                    return new UsageErrorCommand(UsageText);
+            }
+        }
+
+        return jobPath is null ? new UsageErrorCommand(UsageText) : new PublishCommand(jobPath, timeout);
+    }
+
+    private static CliCommand ParseCollection(string[] args)
+    {
+        ulong? collectionId = null;
+        List<ulong> addIds = [];
+        HashSet<ulong> seen = [];
+        string? descriptionFile = null;
+        TimeSpan timeout = TimeSpan.FromMinutes(DefaultTimeoutMinutes);
+        bool hasTimeout = false;
+
+        int i = 1;
+        while (i < args.Length)
+        {
+            switch (args[i])
+            {
+                case "--id":
+                    if (collectionId is not null || i + 1 >= args.Length)
+                    {
+                        return new UsageErrorCommand(UsageText);
+                    }
+
+                    if (!TryParseWorkshopId(args[i + 1], out ulong parsedId))
+                    {
+                        return new UsageErrorCommand($"--id {args[i + 1]} is not a Workshop item id");
+                    }
+
+                    collectionId = parsedId;
+                    i += 2;
+                    break;
+                case "--add":
+                    i++;
+                    int start = i;
+                    while (i < args.Length && !args[i].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        if (!TryParseWorkshopId(args[i], out ulong addId))
+                        {
+                            return new UsageErrorCommand($"--add {args[i]} is not a Workshop item id");
+                        }
+
+                        if (seen.Add(addId))
+                        {
+                            addIds.Add(addId);
+                        }
+
+                        i++;
+                    }
+
+                    if (i == start)
+                    {
+                        return new UsageErrorCommand(UsageText);
+                    }
+
+                    break;
+                case "--description-file":
+                    if (descriptionFile is not null || i + 1 >= args.Length || string.IsNullOrWhiteSpace(args[i + 1]))
+                    {
+                        return new UsageErrorCommand(UsageText);
+                    }
+
+                    descriptionFile = args[i + 1];
+                    i += 2;
+                    break;
+                case "--timeout-minutes":
+                    if (hasTimeout || i + 1 >= args.Length)
+                    {
+                        return new UsageErrorCommand(UsageText);
+                    }
+
+                    if (!TryParseTimeout(args[i + 1], out timeout))
+                    {
+                        return new UsageErrorCommand("--timeout-minutes needs a positive number");
+                    }
+
+                    hasTimeout = true;
+                    i += 2;
+                    break;
+                default:
+                    return new UsageErrorCommand(UsageText);
+            }
+        }
+
+        if (collectionId is null || (addIds.Count == 0 && descriptionFile is null))
+        {
+            return new UsageErrorCommand(UsageText);
+        }
+
+        return new CollectionCommand(collectionId.Value, addIds, descriptionFile, timeout);
+    }
+
+    private static bool TryParseWorkshopId(string text, out ulong id)
+        => ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out id) && id != 0;
+
+    private static bool TryParseTimeout(string text, out TimeSpan timeout)
+    {
+        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double value)
+            && double.IsFinite(value)
+            && value > 0)
+        {
+            timeout = TimeSpan.FromMinutes(value);
+            return true;
+        }
+
+        timeout = default;
+        return false;
     }
 }
