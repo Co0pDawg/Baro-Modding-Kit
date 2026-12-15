@@ -143,8 +143,8 @@ def test_catch_all_reports_child_elements_and_wire_links() -> None:
     after = edit(CLEAN_SUB, '<Item identifier="lamp" ID="5" rect="400,0,16,16">', '<Item identifier="lamp" ID="5" rect="400,0,16,16">\n    <LightComponent />')
     text = _diff(CLEAN_SUB, after)
     assert "== Other differences ==\n  ? Item lamp@400,0 #5: child elements added, removed or reordered" in text
-    swapped = edit(CLEAN_SUB, '<link w="11" />\n      </output>', '<link w="11" i="1" />\n      </output>')
-    assert _diff(CLEAN_SUB, swapped) == (
+    indexed = edit(CLEAN_SUB, '<link w="11" />\n      </output>', '<link w="11" i="0" />\n      </output>')
+    assert _diff(indexed, edit(indexed, 'w="11" i="0"', 'w="11" i="1"')) == (
         "== Other differences ==\n  ? Item button@200,0 #3: wire ends swapped (link end index changed)"
     )
 
@@ -247,11 +247,18 @@ def test_editing_one_of_two_stacked_items_does_not_swap_them() -> None:
 
 
 def test_a_wire_end_swap_is_reported_next_to_another_connection_change() -> None:
+    before = edit(CLEAN_SUB, '<link w="10" />\n      </input>', '<link w="10" i="0" />\n      </input>')
     after = edit(
-        CLEAN_SUB,
-        '<link w="10" />\n      </input>\n      <input name="toggle">\n        <link w="11" />\n      </input>',
+        before,
+        '<link w="10" i="0" />\n      </input>\n      <input name="toggle">\n        <link w="11" />\n      </input>',
         '<link w="10" i="1" />\n      </input>\n      <input name="toggle" />',
     )
-    text = _diff(CLEAN_SUB, after)
+    text = _diff(before, after)
     assert "button@200,0.signal_out <-> lamp@100,0.toggle" in text
     assert "lamp@100,0 #2: wire ends swapped" in text
+
+
+def test_adding_the_wire_end_index_is_one_line_not_a_swap() -> None:
+    assert _diff(CLEAN_SUB, CLEAN_SUB.replace('w="11"', 'w="11" i="0"')) == (
+        "== Other differences ==\n  ? 2 item(s): wire end index added or removed (older files leave it out)"
+    )

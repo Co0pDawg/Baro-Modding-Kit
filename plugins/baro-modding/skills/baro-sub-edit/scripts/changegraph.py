@@ -400,8 +400,16 @@ def _pin_links(elem: ET.Element, tokens: dict[str, str]) -> list[tuple[str, str,
     ]
 
 
-def _ends_swapped(before: ET.Element, after: ET.Element, tok_b: dict[str, str], tok_a: dict[str, str]) -> bool:
-    """Return True if a wire both versions have on the same pin joins it by its other end."""
+def _end_changes(
+    before: ET.Element, after: ET.Element, tok_b: dict[str, str], tok_a: dict[str, str]
+) -> tuple[bool, bool]:
+    """Compare the end index `i` of the wires both versions have on the same pin.
+
+    Returns:
+        `(swapped, rewritten)`: a wire joins by its other end; a wire has the index in
+        only one version. Older files leave it out, and the game then takes the wire's
+        first free end (`Connection.cs:203-211, 431`).
+    """
 
     def ends(elem: ET.Element, tokens: dict[str, str]) -> dict[tuple[str, str, str], str | None]:
         return {
@@ -411,7 +419,8 @@ def _ends_swapped(before: ET.Element, after: ET.Element, tok_b: dict[str, str], 
         }
 
     ends_b, ends_a = ends(before, tok_b), ends(after, tok_a)
-    return any(ends_b[key] != ends_a[key] for key in ends_b.keys() & ends_a.keys())
+    changed = [(ends_b[k], ends_a[k]) for k in ends_b.keys() & ends_a.keys() if ends_b[k] != ends_a[k]]
+    return any(None not in c for c in changed), any(None in c for c in changed)
 
 
 def _where(ent: _Entity, label: str) -> str:
@@ -552,6 +561,7 @@ def _compare(before_root: ET.Element, after_root: ET.Element, with_root_attrs: b
 
     # Catch-all: whatever the sections above cannot show still prints a line.
     other: list[str] = []
+    end_rewrites = 0
     shown = {c.subject for c in attr_changes} | moved_subjects
     linked_labels = {end for pair in links_b ^ links_a for end in pair}
     for label, b, a in pending_other:
@@ -560,10 +570,13 @@ def _compare(before_root: ET.Element, after_root: ET.Element, with_root_attrs: b
             other.append(f"{_where(a, label)}: child elements added, removed or reordered")
         if label not in in_connections and _pin_links(b.elem, tok_b) != _pin_links(a.elem, tok_a):
             other.append(f"{_where(a, label)}: wire links changed")
-        if _ends_swapped(b.elem, a.elem, tok_b, tok_a):
+        swapped, rewritten = _end_changes(b.elem, a.elem, tok_b, tok_a)
+        end_rewrites += rewritten
+        if swapped:
             other.append(f"{_where(a, label)}: wire ends swapped (link end index changed)")
         if (
             len(other) == before_other
+            and not rewritten
             and f"{a.tag} {label}" not in shown
             and f"#{a.eid}" not in redrawn
             and label not in in_connections
@@ -571,6 +584,9 @@ def _compare(before_root: ET.Element, after_root: ET.Element, with_root_attrs: b
             and _canonical(b.elem, tok_b) != _canonical(a.elem, tok_a)
         ):
             other.append(f"{_where(a, label)}: differs in a way the sections above do not show")
+
+    if end_rewrites:
+        other.append(f"{end_rewrites} item(s): wire end index added or removed (older files leave it out)")
 
     boxes_b = set(_box_summaries(before_root))
     added_boxes = tuple(b for b in _box_summaries(after_root) if b not in boxes_b)
