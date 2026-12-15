@@ -118,7 +118,7 @@ Current LuaCs treats it exactly like `Lua/Autorun`, and only for enabled mods (`
 **E3. Use unique `require` names** such as `"MyMod.core"`. The module cache is shared by every mod, so two mods with a `"core"` collide.
 
 **E4. Clean up UI, timers and lists in `Hook.Add("stop", ...)`, and handle `roundEnd`.**
-On a client `roundEnd` fires before the round is taken down, so items and characters are still there.
+On a client `roundEnd` fires before the round is taken down, so items and characters are still there **(code only)**.
 
 **E5. Make the script safe to run twice.** A reload runs every script again.
 

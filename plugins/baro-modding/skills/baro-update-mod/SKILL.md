@@ -26,6 +26,8 @@ The audit reports:
 - elements and attributes no vanilla file uses
 - items that DLC extensions will change because of a tag
 
+If the mod uses files from other mods, the audit looks for those in the game's own folders and the Workshop install folder. Add `--mods-dir "<folder>"` for any other place.
+
 Read each line as a lead, not a verdict. An attribute vanilla never uses can still be valid: look it up in the component's class in the game source.
 
 ## Work in this order

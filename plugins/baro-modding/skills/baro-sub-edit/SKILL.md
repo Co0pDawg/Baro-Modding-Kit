@@ -15,20 +15,22 @@ A `.sub` is gzip-compressed XML. Change it with small scripts, check every chang
 | --- | --- |
 | `sub.py unpack My.sub -o work.xml` | Unpacks to XML, byte for byte |
 | `sub.py check work.xml --game "<game folder>"` | Checks IDs, references, pin limits, power links and circuit boxes |
-| `sub.py diff before.sub after.sub` | Lists every item, setting and connection that changed |
+| `sub.py diff before.sub after.sub` | Lists everything that changed: items, rooms, walls, waypoints, settings, connections and redrawn wires. Renumbered IDs don't count as changes |
 | `sub.py channels work.xml` | Lists long diagonal wires |
 | `sub.py route work.xml -o routed.xml` | Redraws those wires in right angles along the sub's existing wire lines |
 | `sub.py pack work.xml -o My-new.sub` | Packs the XML back into a `.sub` |
 
 - It never replaces a file unless you pass `--force`, and then it keeps a dated backup.
-- If the sub uses items from mods, add `--mod "<mod folder>"` once for each mod. Without it those items are reported as unknown.
+- If the sub uses items from mods, add `--mod "<mod folder>"` once for each mod. Without it those items are reported as unknown. The sub must also list each mod in its `requiredcontentpackages`.
+- `check` reads every item in the game first. Add `--prefabs cache.json` to keep the result for next time; it is rebuilt when the game version changes.
+- Exit codes: 0 fine, 1 problems found, 2 the file or command was wrong.
 - Known gap: a mod's own component inside a circuit box is reported as a failure even when it is fine.
 
 ## Work in this order
 
 1. **Close the game, or at least the sub editor and any campaign using the sub.** Back up the file.
 2. **Unpack, and run `check` before changing anything.** Note the problems that were already there.
-3. **Change it with a small script that finds things by content** (identifier plus position, or label text), never by ID. The game renumbers IDs when it saves.
+3. **Change it with a small script that finds things by content** (identifier plus position, or label text), never by ID. The game renumbers IDs when it loads a sub, then saves the new ones.
 4. **Run `check` and `diff`.** The diff should show exactly what you meant to change and nothing else.
 5. **Run `channels`** after adding wires or moving what they connect to, then `route` if needed. `route` changes only how wires are drawn.
 6. **Pack, then test in game.** Say clearly what the tools checked and what still needs a person.

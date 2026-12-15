@@ -33,4 +33,4 @@ Keep the text in the repo, so it changes with the mod. Steam limits a descriptio
 
 For each update, raise the mod version, write a change note and add a changelog entry.
 
-`altnames` in `filelist.xml` helps local copies find a renamed mod, but Workshop installs drop it, so choose the name before you publish.
+`altnames` in `filelist.xml` helps the game find a renamed mod, but only in local copies: a Workshop install replaces that line with its own (`Workshop.cs:493-506`). Choose the name before you publish.

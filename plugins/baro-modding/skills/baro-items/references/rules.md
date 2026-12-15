@@ -126,4 +126,4 @@ An item whose identifier is gone disappears from saves. `aliases` on the new ite
 Attributes marked `IsPropertySaveable.Yes` keep the old value on items already in a save, for example a light's range and colour or a ranged weapon's damage modifier. The exception: if the item became an override, or stopped being one, since the save was made, most values come from the XML again (`Item.cs:4726`). Accept it and say so in your notes, or add an upgrade step.
 
 **F7. Recheck old workarounds after each game update.**
-Vanilla fixes bugs too. A workaround for duffel bags piling up in outposts became unnecessary in 1.15.38.1.
+Vanilla fixes bugs too. A workaround for duffel bags piling up in outposts became unnecessary in 1.15.38.1, going by its changelog and source.

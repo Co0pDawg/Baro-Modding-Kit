@@ -9,7 +9,7 @@ description: Rules, test tools and templates for Barotrauma mods written in Lua 
 
 ## Is Lua needed at all?
 
-Find the engine limit that XML can't get past first. Use Lua only for that one thing, and keep the XML part of the mod working when LuaCs isn't installed. Players of a Lua mod must have LuaCs, and in multiplayer the server does too.
+Find the engine limit that XML can't get past first. Use Lua only for that one thing, and keep the XML part of the mod working when LuaCs isn't installed. Lua runs only where LuaCs is installed: in multiplayer, on the server for game logic and on each client for anything on screen.
 
 ## The ones that cost us the most
 
@@ -24,7 +24,7 @@ Find the engine limit that XML can't get past first. Use Lua only for that one t
 | In the game | A stub that tells the truth |
 | --- | --- |
 | `List<T>` or array | A new table copy on every read |
-| `HashSet`, LINQ result, other collections | A function iterator, not a table |
+| `HashSet`, LINQ result, other collections | A function iterator, not a table. A LINQ result fails if walked twice |
 | Enum | A number |
 | Generic method | A function that acts as if it was given null |
 | Missing member | An error, not nil |
@@ -41,7 +41,7 @@ Find the engine limit that XML can't get past first. Use Lua only for that one t
    pwsh -NoProfile -File <this skill>/scripts/run_moonsharp.ps1 -Script tests/run_tests.lua
    ```
 
-   The second one matters more. Sorting, `#`, number printing and speed all differ.
+   The second one matters more. Sorting, `#`, number printing and speed all differ. It exits with 0 when the tests pass, 1 when they fail and 2 when it can't find LuaCs or the script; add `-Dll "<path>"` if LuaCs is somewhere unusual.
 4. Break the code on purpose and confirm a test fails.
 5. Then test in game. Offline tests can't show you the real engine: hooks that never fire, UI, network and saves need a real run.
 
