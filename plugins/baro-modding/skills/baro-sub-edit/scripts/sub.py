@@ -124,6 +124,9 @@ def cmd_pack(args: argparse.Namespace) -> int:
     """Compress XML text into a `.sub`, refusing XML that does not parse."""
     src = Path(args.input)
     out = Path(args.output) if args.output else src.with_suffix(".sub")
+    if out.suffix.lower() != ".sub":
+        print(f"error: pack writes a .sub file, not {out.name}", file=sys.stderr)
+        return 2
     text = _read_sub_xml(src)
     _write(out, subfile.encode_sub_bytes(text), args.force)
     return 0

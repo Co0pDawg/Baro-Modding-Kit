@@ -16,7 +16,7 @@ Find the engine limit that XML can't get past first. Use Lua only for that one t
 - **Our tests passed and the game failed, again and again, because the stubs were wrong.** Make stubs behave like the engine (table below).
 - **A C# list arrives as a copy.** Changing it changes nothing in the game.
 - **Enums are numbers.** `tostring(character.TeamID)` is `"1"`, not `"Team1"`.
-- **Generic C# methods lose their argument.** The call succeeds, but the method receives null.
+- **Generic C# methods lose their argument.** The call seems to work, but the method receives null.
 - **`think` runs 60 times a second, even while paused.** Spread heavy work over frames.
 - **`t[#t + 1] = x` is very slow in MoonSharp** on big lists: 40,000 appends took about 4.5 seconds against 13 ms with a counter.
 - **`return nil` in a patch replaces the game's result.** A plain `return` doesn't.

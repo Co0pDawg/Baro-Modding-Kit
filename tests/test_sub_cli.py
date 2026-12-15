@@ -149,3 +149,11 @@ def test_bad_input_exits_2_with_one_line(
     assert code == 2 and out == ""
     assert err.startswith("error: ") and err.count("\n") == 1, err
     assert not (tmp_path / "out.xml").exists() and not (tmp_path / "out.sub").exists()
+
+
+def test_pack_refuses_an_output_that_is_not_a_sub(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    xml_path = tmp_path / "boat.xml"
+    xml_path.write_text(CLEAN_SUB, encoding="utf-8")
+    code, _, err = _run(capsys, "pack", xml_path, "-o", tmp_path / "boat.zip")
+    assert code == 2 and "boat.zip" in err
+    assert not (tmp_path / "boat.zip").exists()

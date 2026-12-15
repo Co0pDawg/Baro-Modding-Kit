@@ -7,13 +7,17 @@ by `MapEntity.LoadAll` at `MapEntity.cs:800`), and saves the new IDs
 `WayPoint.cs:1231`). Matching runs in this order:
 
 1. Every non-wire entity by kind + identifier + position (`rect`, WayPoint `x,y`,
-   LinkedSubmarine `pos`); ties go to ID order, then file order.
+   LinkedSubmarine `pos`); ties go to the same settings first, then ID order, then
+   file order.
 2. Every wire by its identifier and the matched pins at its ends, then the rest by
    identifier + `rect`.
-3. Leftovers with the same kind, ID and identifier are the same entity, moved.
+3. Leftovers with the same kind, ID and identifier are the same entity, moved. A
+   LinkedSubmarine has no ID, so leftovers pair by name, in file order.
 
 References (`linked`, `contained`, `<link w>`, `disconnectedwires`, WayPoint
-`linkedto*`/`ladders`/`gap`, LinkedSubmarine `linkedto`/`originallinkedto`) are
+`linkedto*`/`ladders`/`gap`, LinkedSubmarine `linkedto`/`originallinkedto`, ballast
+flora `claimed` and `ClaimedTarget` `id`) are the ones the engine remaps on load
+(`GetOffsetId` callers); `originalmyport` is an ID inside the linked sub. All are
 compared through the matched entities, so a renumbered copy shows no change. A
 `<LinkedSubmarine>` is compared the same way in its own ID space. Whatever the
 sections do not cover still prints a line under "Other differences".
@@ -36,6 +40,8 @@ import circuitbox  # noqa: E402
 
 # Attributes whose value lists entity IDs of the same sub, separated by ',' or ';'.
 _REF_ANYWHERE = frozenset({"contained", "disconnectedwires"})
+# Child-element references, by element and attribute (`BallastFloraBehavior.cs:456, 533`).
+_REF_ON_CHILD = frozenset({("branch", "claimed"), ("claimedtarget", "id")})
 _REF_ON_ENTITY = frozenset({"linked", "ladders", "gap", "originallinkedto"})
 _WAYPOINT_LINK_RE = re.compile(r"linkedto\d+$")
 _LIST_SPLIT_RE = re.compile(r"([,;])")
@@ -202,11 +208,13 @@ class _Matcher:
         self._pair_of_b: dict[str, int] = {}
         self._pair_of_a: dict[str, int] = {}
 
+        self._match(lambda e: None if e.is_wire else (e.tag, e.identifier.lower(), e.position, _settings(e)))
         self._match(lambda e: None if e.is_wire else (e.tag, e.identifier.lower(), e.position))
         ends_b, ends_a = _wire_ends(before), _wire_ends(after)
         self._match(lambda e: self._wire_key(e, ends_b, self._pair_of_b), lambda e: self._wire_key(e, ends_a, self._pair_of_a))
         self._match(lambda e: (e.tag, e.identifier.lower(), e.position) if e.is_wire else None)
         self._match(lambda e: (e.tag, e.identifier.lower(), e.eid) if e.eid else None, moved=True)
+        self._match(lambda e: (e.tag, e.identifier) if e.tag == "LinkedSubmarine" else None, moved=True)
         self.removed = sorted(self._left_b.values(), key=lambda e: e.index)
         self.added = sorted(self._left_a.values(), key=lambda e: e.index)
 
@@ -279,6 +287,40 @@ def _translate(value: str, tokens: dict[str, str]) -> str:
     return "".join(out)
 
 
+def _is_child_ref(tag: str, attr: str) -> bool:
+    """Return True if a child element's attribute holds entity IDs."""
+    return attr.lower() in _REF_ANYWHERE or (tag.lower(), attr.lower()) in _REF_ON_CHILD
+
+
+def _settings(ent: _Entity) -> tuple[object, ...]:
+    """Return the entity's values without any IDs, to tell duplicates at one spot apart."""
+    own = sorted(
+        (k, v)
+        for k, v in ent.elem.attrib.items()
+        if k != "ID" and k.lower() != "originalmyport" and not _is_entity_ref(ent.tag, k)
+    )
+    if ent.tag == "LinkedSubmarine":
+        return tuple(own)
+    children = [
+        (c.tag, tuple(sorted((k, v) for k, v in c.attrib.items() if not _is_child_ref(c.tag, k))))
+        for c in ent.elem.iter()
+        if c is not ent.elem and isinstance(c.tag, str) and c.tag != "link"
+    ]
+    return (tuple(own), tuple(children))
+
+
+def _label_docking_port(before: ET.Element, after: ET.Element) -> None:
+    """Replace a matched linked sub's `originalmyport` IDs with labels, in place.
+
+    The value is an entity ID in the linked sub's own ID space (`LinkedSubmarine.cs:235, 365`).
+    """
+    tok_b, tok_a, _ = _Matcher(_entities(before), _entities(after)).tokens()
+    for elem, tokens in ((before, tok_b), (after, tok_a)):
+        port = elem.get("originalmyport")
+        if port is not None:
+            elem.set("originalmyport", _translate(port, tokens))
+
+
 def _is_entity_ref(tag: str, attr: str) -> bool:
     """Return True if a top-level entity attribute holds entity IDs."""
     low = attr.lower()
@@ -317,7 +359,7 @@ def _flat_attrs(ent: _Entity, tokens: dict[str, str]) -> dict[str, str]:
                 label = child.tag if n == 0 else f"{child.tag}[{n}]"
             path = f"{prefix}{label}"
             for k, v in child.attrib.items():
-                attrs[f"{path}.{k}"] = _translate(v, tokens) if k.lower() in _REF_ANYWHERE else v
+                attrs[f"{path}.{k}"] = _translate(v, tokens) if _is_child_ref(child.tag, k) else v
             walk(child, path + "/")
 
     walk(ent.elem, "")
@@ -362,7 +404,7 @@ def _canonical(elem: ET.Element, tokens: dict[str, str], top: bool = True) -> ob
     for k, v in elem.attrib.items():
         if top and k == "ID":
             continue
-        is_ref = _is_entity_ref(elem.tag, k) if top else (k.lower() in _REF_ANYWHERE or (elem.tag == "link" and k == "w"))
+        is_ref = _is_entity_ref(elem.tag, k) if top else (_is_child_ref(elem.tag, k) or (elem.tag == "link" and k == "w"))
         attrs.append((k, _translate(v, tokens) if is_ref else v))
     kids: tuple[object, ...] = ()
     if not (top and elem.tag == "LinkedSubmarine"):
@@ -454,11 +496,14 @@ def _compare(before_root: ET.Element, after_root: ET.Element, with_root_attrs: b
 
     for n, (b, a) in enumerate(matcher.pairs):
         label = names[n]
+        if a.tag == "LinkedSubmarine":
+            _label_docking_port(b.elem, a.elem)
         if b.eid != a.eid:
             renumbered += 1
         skip: set[str] = {"linked"}
         if n in matcher.moved and b.position != a.position:
-            moved_lines.append(f"{a.tag} {label} #{a.eid}: position {b.position!r} -> {a.position!r}")
+            where = f"{a.tag} {label} #{a.eid}" if a.eid is not None else label
+            moved_lines.append(f"{where}: position {b.position!r} -> {a.position!r}")
             skip |= {"rect", "x", "y", "pos"}
         if a.is_wire:
             wb, wa = b.elem.find("Wire"), a.elem.find("Wire")

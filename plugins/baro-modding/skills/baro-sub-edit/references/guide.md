@@ -66,7 +66,7 @@ The game loads a sub that breaks these rules without a visible error (at most a 
 
 | Rule | What goes wrong |
 | --- | --- |
-| A pin holds at most 5 wires by default, some fewer (a reactor's `power_out` takes 1) and some more (a door's power pin takes 6). Read `maxwires` from the item's prefab. | Extra wires are dropped on load, silently. |
+| A pin holds at most 5 wires by default, some fewer (a reactor's `power_out` takes 1) and some more (a door's power pin takes 6, of which players can wire 5). Read `maxwires` from the item's prefab. | Extra wires are dropped on load, silently. |
 | Power flows only from an output to an input, unless a junction box or docking port sits between. | A wire joining two inputs, or two outputs, carries nothing. |
 | Inside a circuit box's XML, every component element must come before every wire element. | Wires listed before their components are dropped on load. |
 | A circuit box's `backingitemid` is a `slot,stack` pair in the box's own component or wire container, not an entity ID. | Treating it as an ID corrupts the box. |

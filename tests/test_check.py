@@ -324,3 +324,13 @@ def test_prefab_scan_needs_a_game_folder(monkeypatch: pytest.MonkeyPatch, tmp_pa
     monkeypatch.setenv("BAROTRAUMA_DIR", str(tmp_path / "missing"))
     with pytest.raises(RuntimeError, match="does not exist"):
         subnet.prefabs()
+
+
+def test_a_dlc_only_update_changes_the_version_key(tmp_path: Path) -> None:
+    filelist = tmp_path / "DLC" / "Some DLC" / "filelist.xml"
+    filelist.parent.mkdir(parents=True)
+    keys = set()
+    for dlc in ("1.0", "1.1"):
+        filelist.write_text(f'<ContentPackage name="Some DLC" modversion="{dlc}" gameversion="9.9" />', encoding="utf-8")
+        keys.add(subnet.game_version_key(tmp_path))
+    assert len(keys) == 2

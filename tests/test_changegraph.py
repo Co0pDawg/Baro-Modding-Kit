@@ -170,3 +170,66 @@ def test_linked_submarine_contents_are_compared_inside_it() -> None:
     after = edit(FULL_SUB, '<Item identifier="lamp" ID="1" rect="0,0,16,16" />', '<Item identifier="lamp" ID="1" rect="0,0,16,16" condition="5" />')
     text = _diff(FULL_SUB, after)
     assert text == "== LinkedSubmarine 'Shuttle': inside ==\n  == Attributes changed ==\n    ~ Item lamp@0,0 condition: '' -> '5'"
+
+
+def test_docking_port_id_is_compared_inside_the_linked_sub() -> None:
+    moved_ids = edit(
+        edit(FULL_SUB, 'identifier="lamp" ID="1" rect="0,0,16,16"', 'identifier="lamp" ID="4" rect="0,0,16,16"'),
+        'identifier="button" ID="2" rect="50,0,16,16" linked="1"',
+        'identifier="button" ID="5" rect="50,0,16,16" linked="4"',
+    )
+    followed = edit(moved_ids, 'originalmyport="2"', 'originalmyport="5"')
+    assert "No differences" in _diff(FULL_SUB, followed)
+    # The raw number is the same, but it no longer names the button.
+    assert "originalmyport" in _diff(FULL_SUB, moved_ids)
+
+
+FLORA_SUB = edit(
+    FULL_SUB,
+    '<Hull identifier="" ID="31" rect="0,200,400,200" linked="32" />',
+    """<Hull identifier="" ID="31" rect="0,200,400,200" linked="32">
+    <BallastFlora identifier="ballastflora"><Branch ID="0" claimed="30" /><ClaimedTarget id="30" branchId="0" /></BallastFlora>
+  </Hull>""",
+)
+
+
+def test_ballast_flora_claims_are_references() -> None:
+    renamed = edit(FLORA_SUB, 'identifier="wall" ID="30"', 'identifier="wall" ID="40"')
+    followed = edit(edit(renamed, 'claimed="30"', 'claimed="40"'), 'ClaimedTarget id="30"', 'ClaimedTarget id="40"')
+    assert "No differences" in _diff(FLORA_SUB, followed)
+    assert "claimed" in _diff(FLORA_SUB, edit(renamed, 'ClaimedTarget id="30"', 'ClaimedTarget id="40"'))
+    assert "ClaimedTarget.id" in _diff(FLORA_SUB, edit(renamed, 'claimed="30"', 'claimed="40"'))
+
+
+def test_a_moved_linked_sub_is_still_compared_inside() -> None:
+    after = edit(edit(FULL_SUB, 'pos="0,-500"', 'pos="16,-500"'), 'ID="2" rect="50,0,16,16"', 'ID="2" rect="60,0,16,16"')
+    text = _diff(FULL_SUB, after)
+    assert "'0,-500' -> '16,-500'" in text
+    assert "'50,0,16,16' -> '60,0,16,16'" in text
+    assert "Entities removed" not in text
+
+
+def test_duplicates_at_one_spot_pair_by_their_settings() -> None:
+    twins = edit(
+        FULL_SUB,
+        '  <Structure identifier="wall" ID="30" rect="0,100,64,16" />',
+        """  <Structure identifier="wall" ID="30" rect="0,100,64,16" tint="red" />
+  <Structure identifier="wall" ID="41" rect="0,100,64,16" tint="blue" />""",
+    )
+    one_left = edit(twins, '  <Structure identifier="wall" ID="30" rect="0,100,64,16" tint="red" />\n', "")
+    text = _diff(twins, one_left)
+    assert "#30" in text and "tint" not in text
+
+
+def test_identifier_case_does_not_unpair_an_entity() -> None:
+    cg = changegraph.compute_changegraph(FULL_SUB, edit(FULL_SUB, 'identifier="wall"', 'identifier="Wall"'))
+    assert not cg.added and not cg.removed
+
+
+def test_a_reordered_links_list_is_reported_without_claiming_a_link_changed() -> None:
+    one = edit(FULL_SUB, 'ID="31" rect="0,200,400,200" linked="32"', 'ID="31" rect="0,200,400,200" linked="32,30"')
+    other = edit(FULL_SUB, 'ID="31" rect="0,200,400,200" linked="32"', 'ID="31" rect="0,200,400,200" linked="30,32"')
+    # The game saves links in their own order, not by ID (`MapEntity.cs:1032`).
+    assert _diff(one, other) == (
+        "== Other differences ==\n  ? Hull Hull@0,200 #31: differs in a way the sections above do not show"
+    )

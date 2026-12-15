@@ -62,8 +62,8 @@ They throw when a game update renames the member. Log which one failed and turn 
 
 **B6. Patch named methods, not compiler-generated ones** (`<`, `b__`, `DisplayClass`). The names change with any edit to the class.
 
-**B7. You can't register or patch types outside the game's own assemblies while the sandbox is on.**
-LuaCs checks type names and assemblies against a fixed list, so code inside DLC plugins is out of reach. Work through the public game types they build on.
+**B7. You can't patch code inside DLC plugins while the sandbox is on.**
+LuaCs patches only the game's own assemblies. Registering a DLC type to read it depends on the LuaCs version: 1.0.124 lists the Home & Harbor types as allowed, other versions may not, and we haven't tried it in game. Work through the public game types they build on.
 
 **B8. If you must edit a game list, register its exact type, edit, then unregister.**
 Registration is global: it changes what every other mod gets when it reads that list type. Keep it to the one call that needs it, and unregister even when the edit fails.

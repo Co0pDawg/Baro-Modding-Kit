@@ -120,7 +120,7 @@ def game_dir_from(game_dir: Path | str | None = None) -> Path:
 
 
 def game_version_key(game_path: Path) -> str:
-    """Return the installed game's version text: Vanilla's `gameversion` and each DLC's."""
+    """Return the installed game's version text: Vanilla's `gameversion` and each DLC's versions."""
     parts: list[str] = []
     for filelist in [game_path / "Content" / "ContentPackages" / "Vanilla.xml"] + sorted(
         game_path.glob("DLC/*/filelist.xml")
@@ -130,7 +130,8 @@ def game_version_key(game_path: Path) -> str:
         except (ET.ParseError, OSError):
             parts.append(f"{filelist.parent.name}=?")
             continue
-        version = root.get("gameversion") or root.get("modversion") or ""
+        # A DLC can update without a new game version, so both count.
+        version = "/".join(v for v in (root.get("gameversion"), root.get("modversion")) if v)
         parts.append(f"{root.get('name') or filelist.parent.name}={version}")
     return "; ".join(parts)
 
