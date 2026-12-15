@@ -544,6 +544,8 @@ def format_plan(plan: Plan) -> list[str]:
                     f"will NOT add to {plan.collection_id}: the item is {plan.visibility}; "
                     "collection.py sync adds it once it is public"
                 )
+            elif plan.pending and plan.visibility is None:
+                collection = f"will add to {plan.collection_id} if the item is public"
             elif plan.collection_title is not None:
                 collection = (
                     f"will add to {plan.collection_id} '{plan.collection_title}'"

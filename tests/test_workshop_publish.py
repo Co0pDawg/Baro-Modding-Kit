@@ -1634,6 +1634,46 @@ def test_publish_one_new_item_adds_to_configured_collection(
     assert "collection: added to 3853003996" in out
 
 
+def test_publish_one_new_item_already_in_collection_says_so(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    desk.set_collection("3853003996")
+    plan = _plan(desk, "18")
+    assert plan.ok, plan.problems
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        if args[0] == "publish":
+            return {"ok": True, "workshopId": "42", "created": True}
+        return {"ok": True, "added": [], "alreadyIn": ["42"]}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.publish_one(
+        plan, desk.root / "fake.exe", datetime(2026, 12, 15, 12, 0)
+    )
+    out = capsys.readouterr().out
+    assert "collection: already in 3853003996" in out
+    assert "collection: added" not in out
+
+
+def test_pending_plan_without_visibility_says_it_joins_only_if_public(
+    desk: Desk,
+) -> None:
+    _update_mod(desk)
+    desk.set_collection("3853003996")
+    screens.record_published(
+        desk.shots / "14 Assigned Suits",
+        "3855798324",
+        [],
+        datetime(2026, 12, 15),
+        pending=True,
+    )
+    plan = _plan(desk, "14")
+    assert plan.pending and plan.visibility is None
+    text = "\n".join(publish.format_plan(plan))
+    assert "will add to 3853003996 if the item is public" in text
+
+
 def test_publish_one_collection_failure_is_reported_and_does_not_fail_publish(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1679,7 +1719,11 @@ def test_publish_one_update_does_not_call_collection(
         if args[0] == "check":
             return {
                 "ok": True,
-                "item": {"title": "Assigned Suits", "ownedByUser": True},
+                "item": {
+                    "title": "Assigned Suits",
+                    "ownedByUser": True,
+                    "visibility": "public",
+                },
             }
         return {"ok": True, "workshopId": "3855798324", "created": False}
 
