@@ -22,6 +22,7 @@ Not using an AI agent? The rule lists are ordinary documents, and the tools are 
 
 ## Guides
 
+- [What the mod audit finds](docs/audit-example.md): a real run that caught an outdated item the game never complained about.
 - [Sort your mod list into separators](docs/mod-list-separators.md): a prompt that has an agent group your enabled mods under headers, using the Enhanced Mod List mod. For players too, with no modding needed.
 
 ## Install
