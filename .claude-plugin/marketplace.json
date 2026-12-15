@@ -1,0 +1,14 @@
+{
+  "name": "baro-modding-kit",
+  "description": "Skills, rules and tools for modding Barotrauma with an AI coding agent.",
+  "owner": {
+    "name": "Co0pDawg"
+  },
+  "plugins": [
+    {
+      "name": "baro-modding",
+      "source": "./plugins/baro-modding",
+      "description": "Barotrauma modding skills: items, bot AI, LuaCs Lua, updating old mods and editing submarines."
+    }
+  ]
+}

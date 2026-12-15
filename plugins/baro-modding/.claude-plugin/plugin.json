@@ -1,0 +1,12 @@
+{
+  "name": "baro-modding",
+  "version": "0.1.0",
+  "description": "Barotrauma modding skills: items, bot AI, LuaCs Lua, updating old mods and editing submarines.",
+  "author": {
+    "name": "Co0pDawg"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/Co0pDawg/Baro-Modding-Kit",
+  "repository": "https://github.com/Co0pDawg/Baro-Modding-Kit",
+  "keywords": ["barotrauma", "modding", "luacs", "lua", "submarine"]
+}

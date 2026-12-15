@@ -4,8 +4,8 @@
 --   pwsh -NoProfile -File <kit>/skills/baro-lua/scripts/run_moonsharp.ps1 -Script tests/run_tests.lua
 -- It prints one FAIL line per failed check, a summary, and exits 1 when anything failed.
 --
--- The stubs below stand in for the engine: they copy how values reach Lua in game (C# collections are
--- iterated by a generic for, enums are numbers, Hook/Timer/Game are tables of functions), but they are not
+-- The stubs below stand in for the engine: they copy how values reach Lua in game (a C# List is a fresh table
+-- copy, other collections are iterators, enums are numbers, a missing member is an error), but they are not
 -- the engine. Passing here does not prove the mod works: an in-game run is still needed.
 
 local script_dir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
@@ -38,8 +38,35 @@ end
 
 -- Engine stubs -----------------------------------------------------------------------------------
 
--- A C# collection as MoonSharp shows it: usable once in `for x in collection do`, with no Count, no
--- indexing and no working GetEnumerator(). Build a fresh one for every read, as the game does.
+-- A C# List or array as Lua sees it: a new table copy on every read, so changing it changes nothing in game.
+local function clr_list(values)
+    local copy = {}
+    for i, value in ipairs(values) do
+        copy[i] = value
+    end
+    return copy
+end
+
+-- A game object as Lua sees it: reading or writing a member it does not have is an error, not nil.
+local function clr_object(members)
+    return setmetatable({}, {
+        __index = function(_, key)
+            if members[key] == nil then
+                error("cannot access field " .. tostring(key) .. " of userdata")
+            end
+            return members[key]
+        end,
+        __newindex = function(_, key, value)
+            if members[key] == nil then
+                error("cannot access field " .. tostring(key) .. " of userdata")
+            end
+            members[key] = value
+        end,
+    })
+end
+
+-- Any other C# collection (a HashSet, a LINQ result): usable once in `for x in collection do`, with no Count,
+-- no indexing and no GetEnumerator().
 local function clr_enumerable(values)
     local i = 0
     return function()
@@ -70,6 +97,7 @@ local function reset_stubs(opts)
         IsMultiplayer = opts.multiplayer == true,
         IsSingleplayer = opts.multiplayer ~= true,
         RoundStarted = opts.round_started ~= false,
+        Paused = opts.paused == true,
     }
     Hook = {
         Add = function(event_name, id, fn)
@@ -89,11 +117,11 @@ local function reset_stubs(opts)
             world.timers[#world.timers + 1] = { at = world.clock + ms / 1000, fn = fn }
         end,
     }
-    -- Every read of Character.CharacterList returns a new one-shot enumerable, like a C# list property.
+    -- CharacterList is a List<Character>: every read returns a new table copy.
     Character = setmetatable({}, {
         __index = function(_, key)
             if key == "CharacterList" then
-                return clr_enumerable(world.characters)
+                return clr_list(world.characters)
             end
             return nil
         end,
@@ -125,7 +153,7 @@ local function advance(seconds)
 end
 
 local function make_character(team, is_dead)
-    return { TeamID = team, IsDead = is_dead == true }
+    return clr_object({ TeamID = team, IsDead = is_dead == true })
 end
 
 -- Loads the mod with print captured; returns the module table the file returns.
@@ -152,7 +180,7 @@ end
 
 -- Tests ------------------------------------------------------------------------------------------
 
-test("count_crew reads a C# collection by generic for and compares teams as numbers", function()
+test("count_crew reads both collection shapes and compares teams as numbers", function()
     reset_stubs()
     local mod = load_mod()
     local list = {
@@ -161,7 +189,8 @@ test("count_crew reads a C# collection by generic for and compares teams as numb
         make_character(CharacterTeamType.Team2),
         make_character(1),
     }
-    eq("living team 1", mod.count_crew(clr_enumerable(list), mod.PLAYER_TEAM), 2)
+    eq("living team 1, list", mod.count_crew(clr_list(list), mod.PLAYER_TEAM), 2)
+    eq("living team 1, other collection", mod.count_crew(clr_enumerable(list), mod.PLAYER_TEAM), 2)
     eq("living team 2", mod.count_crew(clr_enumerable(list), CharacterTeamType.Team2), 1)
     eq("empty list", mod.count_crew(clr_enumerable({}), mod.PLAYER_TEAM), 0)
 end)
@@ -188,6 +217,20 @@ test("no checks before the round starts", function()
     load_mod()
     capture(function() fire("think") end)
     eq("nothing logged", #world.printed, 0)
+end)
+
+test("no checks while the game is paused", function()
+    reset_stubs({ paused = true, characters = { make_character(1) } })
+    load_mod()
+    capture(function() fire("think") end)
+    eq("nothing logged", #world.printed, 0)
+end)
+
+test("a misspelled member is an error, as it is in game", function()
+    reset_stubs()
+    local character = make_character(1)
+    check("read raises", not pcall(function() return character.TeamId end))
+    check("write raises", not pcall(function() character.Dead = true end))
 end)
 
 test("a multiplayer client registers nothing", function()

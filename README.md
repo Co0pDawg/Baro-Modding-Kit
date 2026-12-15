@@ -1,2 +1,65 @@
-# Baro-Modding-Kit
-Skills, rules and tools for modding Barotrauma with an AI coding agent: item XML, bot AI, LuaCs Lua, mod audits and submarine edits
+# Baro Modding Kit
+
+Skills, rules and tools for modding [Barotrauma](https://barotraumagame.com/) with an AI coding agent. They come from building and updating more than a dozen mods and submarines, and from the mistakes made on the way.
+
+An agent left to itself guesses how the game works, and Barotrauma rarely tells you when the guess is wrong: a misspelled attribute is ignored, a Lua call does nothing, a wire disappears on load. This kit gives the agent the rules we had to learn, the engine code behind them, and tools that catch the mistakes.
+
+## What's in it
+
+| Skill | Use it for | Tools |
+| --- | --- | --- |
+| [`baro-items`](plugins/baro-modding/skills/baro-items/SKILL.md) | Item XML: overrides, effects, containers, recipes, balance | Rules only |
+| [`baro-bot-ai`](plugins/baro-modding/skills/baro-bot-ai/SKILL.md) | Crew bots: orders, priorities, turrets, cleaning up, diving gear | Rules only |
+| [`baro-lua`](plugins/baro-modding/skills/baro-lua/SKILL.md) | Lua mods for LuaCs: hooks, multiplayer, speed, testing | Test runner for the game's own Lua interpreter, test template, luacheck config |
+| [`baro-update-mod`](plugins/baro-modding/skills/baro-update-mod/SKILL.md) | Updating an old mod, checking after a game update, publishing | Mod audit, game version check |
+| [`baro-sub-edit`](plugins/baro-modding/skills/baro-sub-edit/SKILL.md) | Submarine files: wiring, circuits, bots, campaign saves | Unpack, pack, check, compare, wire routing |
+
+Not using an AI agent? The rule lists are ordinary documents, and the tools are ordinary command-line scripts:
+[item rules](plugins/baro-modding/skills/baro-items/references/rules.md) ·
+[bot AI rules](plugins/baro-modding/skills/baro-bot-ai/references/rules.md) ·
+[Lua rules](plugins/baro-modding/skills/baro-lua/references/rules.md) ·
+[submarine guide](plugins/baro-modding/skills/baro-sub-edit/references/guide.md)
+
+## Install
+
+**Claude Code**, inside a session:
+
+```
+/plugin marketplace add Co0pDawg/Baro-Modding-Kit
+/plugin install baro-modding@baro-modding-kit
+```
+
+**Any other agent:** each folder in `plugins/baro-modding/skills` works by itself. Copy the ones you want to wherever your agent reads skills. If it doesn't support skills, tell it in your project instructions to read that folder's `SKILL.md` before working on that kind of change.
+
+Then ask for what you want in plain words: "audit this mod against the current game", "why does this battery never drain?", "check my sub's wiring".
+
+## What you need
+
+- Barotrauma installed. The tools read item data from your own copy; none of it is included here.
+- Python 3.10 or later for the mod and submarine tools. Nothing else to install.
+- For Lua mods: [LuaCs](https://github.com/evilfactory/LuaCsForBarotrauma), and PowerShell 7 on Windows for the test runner.
+
+Setting `BAROTRAUMA_DIR` to your game folder saves passing it each time:
+
+```
+setx BAROTRAUMA_DIR "C:\Program Files (x86)\Steam\steamapps\common\Barotrauma"
+```
+
+## How far to trust it
+
+- The rules were checked against the source of Barotrauma **1.15.38.1** in December 2026. Those that came from play or tests instead are marked. Updates will make some of them wrong, so the skills tell the agent to look things up again.
+- The tools were run on real mods and submarines, but they can't replace playing. Test in game, and back up your saves and subs first.
+- The audit reports leads, not verdicts.
+
+## Related
+
+- [Campaign Sub Updater](https://github.com/Co0pDawg/Baro-Campaign-Sub-Updater): move a running campaign to a newer version of its submarine
+- [Sub building guide](https://github.com/Co0pDawg/Baro-Sub-Building-Guide): the submarine guide by itself
+
+## Contributing
+
+Corrections are very welcome, above all "this changed in version X". For a rule, say what went wrong, how you confirmed it (file and member name, or what you saw in game) and the game version. For a tool, add a test; `python -m pytest tests` runs them all. Please don't add game files or other people's mod files.
+
+## License
+
+[MIT](LICENSE) for everything in this repo. Barotrauma belongs to its owners, and this is an unofficial fan project.

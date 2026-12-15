@@ -12,20 +12,34 @@ Mod.PLAYER_TEAM = 1
 Mod.next_check = 0
 Mod.last_count = nil
 
--- Counts the living characters of `team`. `characters` is a C# collection: MoonSharp runs it in a generic
--- for directly (a for over pairs() or a call to GetEnumerator() does not work in game).
+-- Calls fn for each element of a C# collection. A List or array reaches Lua as a table copy; any other
+-- collection (a HashSet, a LINQ result) can only be walked by a bare for. GetEnumerator() works for neither.
+function Mod.each(collection, fn)
+    if type(collection) == "table" then
+        for _, value in ipairs(collection) do
+            fn(value)
+        end
+    else
+        for value in collection do
+            fn(value)
+        end
+    end
+end
+
+-- Counts the living characters of `team` in a C# collection.
 function Mod.count_crew(characters, team)
     local count = 0
-    for character in characters do
+    Mod.each(characters, function(character)
         if not character.IsDead and character.TeamID == team then
             count = count + 1
         end
-    end
+    end)
     return count
 end
 
 function Mod.on_think()
-    if not Game.RoundStarted then
+    -- think keeps running while the game is paused.
+    if Game.Paused or not Game.RoundStarted then
         return
     end
     local now = Timer.GetTime()
