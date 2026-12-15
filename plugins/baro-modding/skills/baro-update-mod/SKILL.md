@@ -22,7 +22,7 @@ The audit reports:
 - references to items, afflictions and particles that don't exist
 - items defined twice
 - how each override differs from the vanilla item today
-- missing images and sounds, and names that differ only in upper and lower case (these fail on Linux)
+- missing images and sounds, and names that differ only in upper and lower case (the game corrects these, so fixing them is optional)
 - elements and attributes no vanilla file uses
 - items that DLC extensions will change because of a tag
 

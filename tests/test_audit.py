@@ -437,6 +437,30 @@ class RealModSmoke(unittest.TestCase):
         audit.render(r)
 
 
+class FileGroups(unittest.TestCase):
+    def test_files_in_a_file_group_are_audited(self):
+        """A <FileGroup> holds files that load on a condition, such as a DLC being enabled."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(audit, "default_workshop_dirs", lambda: []):
+            files = {rel: text for rel, text in FILES.items() if rel.startswith("game/")}
+            files["mod/filelist.xml"] = """<contentpackage name="Mod">
+  <FileGroup>
+    <Conditional dependencies="testdlc" />
+    <Item file="%ModDir%/grouped.xml" />
+    <Item file="%ModDir%/gone.xml" />
+  </FileGroup>
+</contentpackage>"""
+            files["mod/grouped.xml"] = """<Override><Item identifier="lamp" scale="3" /></Override>"""
+            for rel, text in files.items():
+                path = os.path.join(tmp, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            r = audit.audit(os.path.join(tmp, "game"), os.path.join(tmp, "mod"))
+        self.assertEqual(r["mod_items"], 1)
+        self.assertEqual([ident for _, ident, _, _ in r["c_overrides"]], ["lamp"])
+        self.assertTrue(any("gone.xml" in e for e in r["errors"]))
+
+
 class OwnFolderPaths(unittest.TestCase):
     """What the game accepts for a package's own folder, and files it refuses to do without."""
 
