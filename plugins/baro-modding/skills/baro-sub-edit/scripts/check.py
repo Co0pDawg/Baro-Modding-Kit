@@ -615,10 +615,10 @@ def _check_tree(
         elem_label = f"#{elem.get('ID')} {elem.get('identifier') or elem.tag}"
         if elem.tag == "LinkedSubmarine":
             elem_label = f"LinkedSubmarine {elem.get('name')!r}"
-            # The docking port in this sub that holds it (`LinkedSubmarine.cs:307-325`).
-            port = elem.get("linkedto") or "0"
-            if port != "0" and port not in ids:
-                failures.append(f"bad linkedto ref {port} on {elem_label}")
+            # The docking ports in this sub that hold it, as a list (`LinkedSubmarine.cs:229, 479`).
+            for port in (p.strip() for p in (elem.get("linkedto") or "").split(",")):
+                if port not in ("", "0") and port not in ids:
+                    failures.append(f"bad linkedto ref {port} on {elem_label}")
         for ref in (elem.get("linked") or "").split(","):
             if ref and ref not in ids:
                 failures.append(f"bad linked ref {ref} on {elem_label}")

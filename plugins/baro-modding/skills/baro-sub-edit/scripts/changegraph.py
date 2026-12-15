@@ -213,7 +213,9 @@ class _Matcher:
             return None if e.is_wire else (e.tag, e.identifier.lower(), e.position)
 
         count_b, count_a = Counter(map(spot, before)), Counter(map(spot, after))
-        self._match(lambda e: None if count_b[spot(e)] == count_a[spot(e)] else (spot(e), _settings(e)))
+        self._match(
+            lambda e: None if e.is_wire or count_b[spot(e)] == count_a[spot(e)] else (spot(e), _settings(e))
+        )
         self._match(spot)
         ends_b, ends_a = _wire_ends(before), _wire_ends(after)
         self._match(lambda e: self._wire_key(e, ends_b, self._pair_of_b), lambda e: self._wire_key(e, ends_a, self._pair_of_a))

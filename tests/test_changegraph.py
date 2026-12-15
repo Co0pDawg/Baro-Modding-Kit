@@ -262,3 +262,27 @@ def test_adding_the_wire_end_index_is_one_line_not_a_swap() -> None:
     assert _diff(CLEAN_SUB, CLEAN_SUB.replace('w="11"', 'w="11" i="0"')) == (
         "== Other differences ==\n  ? 2 item(s): wire end index added or removed (older files leave it out)"
     )
+
+
+def test_identical_wires_pair_by_their_ends_when_wires_are_added_or_removed() -> None:
+    # Two look-alike wires; the first is deleted and the game closes the gap in the IDs.
+    def sub(*wires: tuple[int, int, int]) -> str:
+        buttons = "".join(
+            f'<Item identifier="button" ID="{n}" rect="{n * 100},0,16,16"><ConnectionPanel><output name="signal_out">'
+            + "".join(f'<link w="{w}" />' for w, b, _ in wires if b == n)
+            + "</output></ConnectionPanel></Item>"
+            for n in (1, 2)
+        )
+        lamps = "".join(
+            f'<Item identifier="lamp" ID="{n}" rect="{n * 100},0,16,16"><ConnectionPanel><input name="toggle">'
+            + "".join(f'<link w="{w}" />' for w, _, x in wires if x == n)
+            + "</input></ConnectionPanel></Item>"
+            for n in (3, 4)
+        )
+        items = "".join(f'<Item identifier="redwire" ID="{w}" rect="0,0,16,16"><Wire nodes="" /></Item>' for w, _, _ in wires)
+        return f'<Submarine name="S">{buttons}{lamps}{items}</Submarine>'
+
+    text = _diff(sub((10, 1, 3), (11, 2, 4)), sub((10, 2, 4)))
+    assert "button@100,0.signal_out <-> lamp@300,0.toggle" in text
+    assert "#10" in text and "wire links changed" not in text
+    assert "lamp@400,0" not in text and "button@200,0" not in text

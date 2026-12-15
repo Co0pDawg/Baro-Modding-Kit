@@ -416,4 +416,6 @@ def test_a_linked_sub_held_by_a_missing_port_fails() -> None:
     shuttle = '  <LinkedSubmarine name="Shuttle" linkedto="{}" />\n</Submarine>'
     assert failures_of(edit(CLEAN_SUB, "</Submarine>", shuttle.format(2))) == []
     assert failures_of(edit(CLEAN_SUB, "</Submarine>", shuttle.format(0))) == []
+    assert failures_of(edit(CLEAN_SUB, "</Submarine>", shuttle.format("1, 2"))) == []
+    assert failures_of(edit(CLEAN_SUB, "</Submarine>", shuttle.format("1,998"))) == ["bad linkedto ref 998 on LinkedSubmarine 'Shuttle'"]
     assert failures_of(edit(CLEAN_SUB, "</Submarine>", shuttle.format(999))) == ["bad linkedto ref 999 on LinkedSubmarine 'Shuttle'"]
