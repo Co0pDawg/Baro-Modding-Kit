@@ -2,12 +2,12 @@
 
 Checked against the Barotrauma 1.15.38.1 source. File names are under `BarotraumaShared/SharedSource`; AI files are in `Characters/AI` and `Characters/AI/Objectives`. Line numbers move with each update, so search for the member name.
 
-Rules without a mark were confirmed by reading the source. **(seen)** means the claim, or the part it follows, was seen in game or in tests but isn't provable from the game source alone.
+Rules without a mark were confirmed by reading the source. A mark covers the claim it follows: **(played)** happened to us in game. **(tested)** was shown outside the game, on the installed MoonSharp library or by a mod's own tests. **(found)** turned up in a real mod's files or in a code review; we didn't watch it happen in game.
 
 ## A. Reaching the AI from Lua
 
 **A1. Don't add objectives with `AIObjectiveManager.AddObjective` from Lua.**
-It is a generic method, and MoonSharp hands it null **(seen)**; it then returns without a word (`AIObjectiveManager.cs:108-116`). Use `objective.AddSubObjective(child)` on a live objective, or `Objectives.Add(obj)` after registering the `List<AIObjective>` type (unregister it straight after; see rule B8 of the `baro-lua` skill).
+It is a generic method, and MoonSharp hands it null **(played, tested)**; it then returns without a word (`AIObjectiveManager.cs:108-116`). Use `objective.AddSubObjective(child)` on a live objective, or `Objectives.Add(obj)` after registering the `List<AIObjective>` type (unregister it straight after; see rule B8 of the `baro-lua` skill).
 Check: read the manager's list back after adding. Make your test stub of `AddObjective` a no-op too, or the tests pass while the game does nothing.
 
 **A2. Look up every class and member in the source of the game version you target.**
@@ -26,7 +26,7 @@ On a multiplayer client `AICharacter.Update` returns before the AI controller (`
 LuaCs `think` runs while paused. The engine skips the AI when the bot is dead, unconscious, incapacitated or `CharacterHealth.Stun > 0`, and on purpose ignores ragdolling (`AICharacter.cs:46-49`), so don't treat ragdolling as being down.
 
 **A7. Give each patch its own `pcall`.**
-On failure, turn off that one feature, leave the vanilla result alone and log once. `Turret.CrewAIOperate` runs every frame for each gunner, so an unguarded error floods the log. Key "log once" on the first line of the error, because the traceback differs by call path **(seen)**.
+On failure, turn off that one feature, leave the vanilla result alone and log once. `Turret.CrewAIOperate` runs every frame for each gunner, so an unguarded error floods the log. Key "log once" on the first line of the error, because the traceback differs by call path **(tested)**.
 
 ## B. Objectives, priorities and orders
 
@@ -105,7 +105,7 @@ A `GetItem` objective built for one specific item skips the search (`AIObjective
 | true | set | Use this one |
 | true | null | Nothing found: unequipping drops the item, cleaning up abandons |
 
-To replace the result, use a Before patch with `PreventExecution` and `ReturnValue`; an After patch can't clear the out parameter **(seen)**. Don't write to the scan index or the ignored-items list, or the scan can loop forever. There are two overloads, so name the parameter types.
+To replace the result, use a Before patch with `PreventExecution` and `ReturnValue`; an After patch can't clear the out parameter **(tested)**. Don't write to the scan index or the ignored-items list, or the scan can loop forever. There are two overloads, so name the parameter types.
 
 **D4. Know how containers are scored.**
 10 if the container's restrictions match the item, 5 for a preferred container, 2 for a secondary one, 1 for an item with no preferences and 0.5 for a fallback locker, each multiplied by a distance factor in which vertical distance counts five times.
@@ -136,13 +136,13 @@ They take a weaker one if that is all there is. The exception is a bot that alre
 ## F. Teams, cost and compatibility
 
 **F1. Set a sub's team before expecting bots to work on it.**
-Orders are refused on a sub that isn't friendly to the bot (`AIObjective.cs:357-388`), which is why bots do nothing on a wreck. Compare `TeamID` as a number: None 0, Team1 1, Team2 2, FriendlyNPC 3 **(seen)**.
+Orders are refused on a sub that isn't friendly to the bot (`AIObjective.cs:357-388`), which is why bots do nothing on a wreck. Compare `TeamID` as a number: None 0, Team1 1, Team2 2, FriendlyNPC 3 **(tested)**.
 
 **F2. Budget every stage and log the worst frame, not the average.**
-AI hooks run on the main thread. One panel froze the game for 70 to 170 ms on each refresh, though it had looked fast in desktop Lua; splitting the work brought its worst step under 20 ms **(seen)**. Index by id rather than scanning every item.
+AI hooks run on the main thread. One panel froze the game for 70 to 170 ms on each refresh, though it had looked fast in desktop Lua; splitting the work brought its worst step under 20 ms **(played)**. Index by id rather than scanning every item.
 
 **F3. Share state with other mods through the item, such as a tag.**
 A tag saves with the item, survives either mod being turned off and is visible to both. A Lua table is none of those.
 
 **F4. Ship a repair path as well as a hook.**
-With one popular AI mod's "take diving gear off when safe" setting on, our patched put-away method was never called, because that mod stows suits itself **(seen)**. A command that puts things right afterwards covered the cases the hook couldn't.
+With one popular AI mod's "take diving gear off when safe" setting on, our patched put-away method was never called, because that mod stows suits itself **(played)**. A command that puts things right afterwards covered the cases the hook couldn't.
