@@ -1,0 +1,31 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{csproj,props,sln}]
+indent_style = space
+indent_size = 2
+
+[*.cs]
+indent_style = space
+indent_size = 4
+csharp_new_line_before_open_brace = all
+csharp_style_namespace_declarations = file_scoped:warning
+csharp_using_directive_placement = outside_namespace:warning
+csharp_style_var_when_type_is_apparent = true:suggestion
+dotnet_style_predefined_type_for_locals_parameters_members = true:warning
+
+dotnet_diagnostic.IDE0161.severity = warning
+dotnet_diagnostic.IDE0065.severity = warning
+dotnet_diagnostic.IDE0049.severity = warning
+
+# A console tool that prints English only: no resource lookup for messages.
+dotnet_diagnostic.CA1303.severity = none
+
+# Test names follow Method_Scenario_ExpectedBehavior (STANDARDS.md, C# Testing).
+[BaroWorkshopUpload.Tests/**.cs]
+dotnet_diagnostic.CA1707.severity = none

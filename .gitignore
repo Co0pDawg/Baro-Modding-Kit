@@ -8,3 +8,8 @@ venv/
 # Never commit game or mod files: the tools read them from the user's install at run time.
 *.sub
 prefabs.json
+# Workshop uploader: Steamworks.NET and Valve binaries are fetched by setup_steamworks.ps1, never committed.
+plugins/baro-modding/skills/baro-workshop-publish/uploader/lib/
+bin/
+obj/
+*.dll

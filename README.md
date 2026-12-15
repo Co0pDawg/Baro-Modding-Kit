@@ -13,12 +13,17 @@ An agent left to itself guesses how the game works, and Barotrauma rarely tells 
 | [`baro-lua`](plugins/baro-modding/skills/baro-lua/SKILL.md) | Lua mods for LuaCs: hooks, multiplayer, speed, testing | Test runner for the game's own Lua interpreter, test template, luacheck config |
 | [`baro-update-mod`](plugins/baro-modding/skills/baro-update-mod/SKILL.md) | Updating an old mod, checking after a game update, publishing | Mod audit, game version check |
 | [`baro-sub-edit`](plugins/baro-modding/skills/baro-sub-edit/SKILL.md) | Submarine files: wiring, circuits, bots, campaign saves | Unpack, pack, check, compare, wire routing |
+| [`baro-workshop-publish`](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) | Publishing and updating mods on the Steam Workshop, gallery screenshots | Publisher with a dry run, screenshot inbox, Steam uploader |
 
 Not using an AI agent? The rule lists are ordinary documents, and the tools are ordinary command-line scripts:
 [item rules](plugins/baro-modding/skills/baro-items/references/rules.md) ·
 [bot AI rules](plugins/baro-modding/skills/baro-bot-ai/references/rules.md) ·
 [Lua rules](plugins/baro-modding/skills/baro-lua/references/rules.md) ·
 [submarine guide](plugins/baro-modding/skills/baro-sub-edit/references/guide.md)
+
+## Publishing to the Workshop
+
+`baro-workshop-publish` uploads a mod the way the game's Publish tab does, from text files you keep in one folder per mod: a description, a change note, tags in the description's file name, a preview and any screenshots you want in the Workshop gallery. Your folders go in a config file outside the repo (see [`config.example.json`](plugins/baro-modding/skills/baro-workshop-publish/config.example.json)). It prints the full plan first and uploads only when you add `--yes`. The [skill](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) explains the folder layout, the setup and exactly what an upload changes.
 
 ## Guides
 
@@ -41,6 +46,7 @@ Then ask for what you want in plain words: "audit this mod against the current g
 
 - Barotrauma installed. The tools read item data from your own copy; none of it is included here.
 - Python 3.10 or later for the mod and submarine tools. Nothing else to install.
+- For the Workshop publisher: Windows x64, the .NET 8 SDK and Steam. Its setup script fetches [Steamworks.NET](https://github.com/rlabrecque/Steamworks.NET) (checked against a pinned hash); Pillow is optional, for shrinking large screenshots.
 - For Lua mods: [LuaCs](https://github.com/evilfactory/LuaCsForBarotrauma), plus Lua 5.2 and [luacheck](https://github.com/lunarmodules/luacheck) to test outside the game. The runner for the game's own Lua interpreter needs Windows and PowerShell 7.
 
 Setting `BAROTRAUMA_DIR` to your game folder saves passing it each time. On Windows:

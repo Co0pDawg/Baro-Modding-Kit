@@ -1,0 +1,78 @@
+---
+name: baro-workshop-publish
+description: Publish or update Barotrauma mods on the Steam Workshop from prepared text files, the way the game's Publish tab does (staged copy, title, description, change note, tags, preview, gallery screenshots), and collect in-game screenshots for a mod's Workshop gallery. Use when asked to publish, upload or update a mod on the Workshop, or to add screenshots to a mod's Workshop page.
+---
+
+# Publishing mods to the Steam Workshop
+
+`scripts/publish.py` turns "publish 10, 14 and 16" into one command. It reads the mod's text files and its LocalMods package, prints exactly what it would send, and uploads only with `--yes`. `scripts/screens.py` collects screenshots for the Workshop gallery. The upload itself is done by `uploader/`, a small .NET program that uses Steamworks.NET; it is the only part that talks to Steam.
+
+Publishing is public and hard to take back. Always run the dry run first and show it to the person. Only run `--yes` when they have read the plan and asked for it. Never pick between candidate files yourself: when the plan says several files fit, ask which one.
+
+## Setup (once)
+
+1. Copy `config.example.json` to `%APPDATA%\baro-workshop-publish\config.json` and fill in the folders. Personal paths belong there, never in the repo. `steamScreenshots: null` finds Steam's screenshot folder for Barotrauma by itself; when several Steam users have one it takes the most recently changed and says so.
+2. Build the uploader (needs the .NET 8 SDK and Windows x64):
+   ```
+   pwsh -NoProfile -File scripts/setup_steamworks.ps1
+   dotnet build -c Release uploader/BaroWorkshopUpload.sln
+   ```
+   The setup script downloads Steamworks.NET Standalone 2025.165.0, checks its SHA-256 and copies `Steamworks.NET.dll` and `steam_api64.dll` into `uploader/lib` (not committed).
+3. Python 3.10 or later. Pillow (`python -m pip install pillow`) is optional: without it, a gallery screenshot of 1 MB or more is an error instead of being shrunk.
+
+Steam must be running and logged in as an account that owns Barotrauma. The uploader starts the Steam API as Barotrauma (app 602960) by setting `SteamAppId`/`SteamGameId` for its own process, as the game does, so no `steam_appid.txt` is needed.
+
+## The text layout
+
+```
+<textRoot>/
+  18 Supply Crates/
+    18 Supply Crates - description (Gameplay mechanics, QOL).txt    new mod: tags in the parentheses
+    18 Supply Crates - change note.txt
+    done/                                                                  published text moves here
+  14 Locker Labels/
+    14 Locker Labels - description 1.0.1.txt     update: optional, only when the page changes
+    14 Locker Labels - change note 1.0.1.txt     update: the version must equal filelist.xml's modversion
+  06 Tool Pack/
+    06d Tool Pack Arm - change note 1.2.1.txt    a folder may hold several packages, one letter each
+<previewRoot>/18 Supply Crates.png          the new mod's preview
+<previewRoot>/14 Locker Labels - 1.0.1.png        an update's new preview (otherwise the preview is unchanged)
+<screenshotRoot>/14 Locker Labels/*.jpg           gallery images (see screens.py)
+```
+
+- A selector is the folder number with an optional letter (`10`, `16`, `06d`) or a folder name.
+- New mod (its filelist.xml has no `steamworkshopid`): an unversioned description and change note. Update: the change note for exactly the filelist's `modversion`; a description for that version only if the page changes. An update's tags stay as they are on Steam unless that version's description name carries tags (`description 1.0.2 (Item, QOL).txt`) or `--tags` is given.
+- Extra variants (`description, 30 modules (Outpost, QOL).txt`, an old unversioned change note) are never guessed between: if more than one file fits, the mod stops and lists them. Pass `--description FILE` / `--change-note FILE`. Files that don't fit are listed as "not used".
+- The LocalMods package is the one whose filelist `name` matches the mod name (the folder name without its number; case, `&amp;` and punctuation ignored). Once a mod has been published, the item id in its screenshot folder's `.published.json` picks between packages first. No match or several matches stop the mod with near matches listed; pass `--mod-dir`.
+- Tags must be Barotrauma's own Workshop tags (case ignored): submarine, item, monster, mission, outpost, beacon station, wreck, ruin, weapons, medical, equipment, art, event set, total conversion, game mode, gameplay mechanics, environment, item assembly, language, qol, client-side, server-side, outdated, library. Anything else stops the mod.
+
+## Commands
+
+```
+python -I scripts/publish.py 10 14 16 06d          dry run: one plan per mod, every problem listed
+python -I scripts/publish.py 14 --yes              upload the mods whose plan has no problem
+python -I scripts/publish.py 14 --only-check-steam read the item's current title, tags, visibility and version
+python -I scripts/screens.py pull --mod 14 --last 3          the 3 newest F12 screenshots
+python -I scripts/screens.py pull --mod 14 --since "2026-12-15 20:00"
+python -I scripts/screens.py list
+```
+
+The person can also drop `.png` or `.jpg` files into `<screenshotRoot>/<NN Mod Name>/` directly. Every image there that is not yet in `.published.json` is added to the gallery on the next upload; nothing is ever removed from the gallery. Images of 1 MB or more are shrunk to JPEG copies (at most 1920 px wide) in a temporary folder; the originals are never changed. Screenshots never replace the main preview.
+
+A mod stops (the others go on, and the exit code is 1) when: Barotrauma is running; the title is over 128 bytes; the description is over 8000 bytes (CRLF counted); the change note is empty; a tag is unknown; the versions disagree; a new mod has no preview; a preview is not a PNG/JPEG under 1 MB; or any file choice is ambiguous.
+
+## What an upload does
+
+Mirroring the game's Publish tab (Barotrauma 1.15.38.1, `PublishTab.cs`, client `Steam/Workshop.cs`):
+
+1. Copies the LocalMods package to a temporary staging folder, skipping dot-files and dot-folders. Only the staged `filelist.xml` is changed: `name` = title, `modversion`, `gameversion` = the installed game's version (from `Barotrauma.deps.json`); `expectedhash` and `installtime` are removed (an empty hash skips the game's load check; a wrong one is fatal).
+2. New mod: creates the Workshop item and writes its `steamworkshopid` into the LocalMods `filelist.xml` at once, so a failed upload is retried as an update instead of creating a second item.
+3. Sets title, description (if any), language (english), metadata `gameversion=…;modversion=…`, tags (if given), visibility (new items public like the game, updates unchanged unless `--visibility`), content, preview (if any), and adds gallery images. Then submits with the change note and shows progress.
+4. After success: writes `modversion`, `steamworkshopid` and `gameversion` into the LocalMods `filelist.xml` (other attributes and the file's formatting kept, `expectedhash`/`installtime` dropped as the game does), moves the used description and change note into `done/`, records the gallery images in `.published.json`, and prints the item's link. If Steam says the Workshop legal agreement needs accepting, the item stays hidden until it is accepted on that page.
+
+It never changes a collection, never publishes to another app, and never removes gallery images.
+
+## Not yet proven
+
+- Uploading while the game is running: refused until someone has tested that the Steam API can run in both at once.
+- The first real upload: do a low-risk update with the person watching, then a new item, then a gallery upload.

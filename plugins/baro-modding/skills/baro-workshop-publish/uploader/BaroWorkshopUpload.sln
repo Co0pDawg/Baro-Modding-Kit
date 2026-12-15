@@ -1,0 +1,34 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BaroWorkshopUpload.Core", "BaroWorkshopUpload.Core\BaroWorkshopUpload.Core.csproj", "{4914FFAD-5682-43C1-A59F-9A80F8BAC4C9}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BaroWorkshopUpload", "BaroWorkshopUpload\BaroWorkshopUpload.csproj", "{A65938A6-EA4D-4146-8422-60CBD6AB8583}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "BaroWorkshopUpload.Tests", "BaroWorkshopUpload.Tests\BaroWorkshopUpload.Tests.csproj", "{552FD047-54A4-4272-BF18-E38BC62AEF75}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{4914FFAD-5682-43C1-A59F-9A80F8BAC4C9}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4914FFAD-5682-43C1-A59F-9A80F8BAC4C9}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4914FFAD-5682-43C1-A59F-9A80F8BAC4C9}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4914FFAD-5682-43C1-A59F-9A80F8BAC4C9}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A65938A6-EA4D-4146-8422-60CBD6AB8583}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A65938A6-EA4D-4146-8422-60CBD6AB8583}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A65938A6-EA4D-4146-8422-60CBD6AB8583}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A65938A6-EA4D-4146-8422-60CBD6AB8583}.Release|Any CPU.Build.0 = Release|Any CPU
+		{552FD047-54A4-4272-BF18-E38BC62AEF75}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{552FD047-54A4-4272-BF18-E38BC62AEF75}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{552FD047-54A4-4272-BF18-E38BC62AEF75}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{552FD047-54A4-4272-BF18-E38BC62AEF75}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

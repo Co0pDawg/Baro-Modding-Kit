@@ -1,0 +1,821 @@
+"""Publish Barotrauma mods to the Steam Workshop the way the game's Publish tab does.
+
+  publish.py SEL [SEL ...]           Dry run: print each mod's plan and every problem. Nothing is uploaded.
+  publish.py SEL [SEL ...] --yes     Print the plans, then upload each mod that has no problem.
+  publish.py SEL ... --only-check-steam
+                                     Read each update's current Workshop item (title, tags, version)
+                                     through the uploader. Read-only.
+
+SEL is a Workshop Text folder number with an optional package letter (10, 16, 06d) or a folder name.
+Overrides, for one SEL only: --description FILE, --change-note FILE, --preview FILE,
+--tags "Item, QOL", --mod-dir LOCALMODS_FOLDER, --visibility public|friends|private|unlisted.
+
+The config (default %APPDATA%/baro-workshop-publish/config.json, see config.example.json) names
+the game, LocalMods, Workshop Text, preview and screenshot folders. The rules for which files are
+used are in ../SKILL.md. A mod with any problem is skipped; the others go ahead.
+After an upload: the LocalMods filelist.xml gets modversion and steamworkshopid (as the game
+writes them), the used description and change note move into done/, and uploaded gallery images
+are recorded in the screenshot folder's .published.json.
+
+Usage: python -I publish.py SEL [SEL ...] [--yes | --only-check-steam] [options]
+Exit codes: 0 every mod ready (or published), 1 a mod stopped or failed, 2 usage or config error.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
+import layout  # noqa: E402
+import screens  # noqa: E402
+
+APP_ID = 602960
+# SteamManager.Workshop.Tags (BarotraumaClient/ClientSource/Steam/Workshop.cs): case-insensitive,
+# otherwise exact. The game sends the selected ones in lower case.
+TAGS = (
+    "submarine", "item", "monster", "mission", "outpost", "beacon station", "wreck", "ruin",
+    "weapons", "medical", "equipment", "art", "event set", "total conversion", "game mode",
+    "gameplay mechanics", "environment", "item assembly", "language", "qol", "client-side",
+    "server-side", "outdated", "library",
+)  # fmt: skip
+VISIBILITIES = ("public", "friends", "private", "unlisted")
+MAX_DESCRIPTION_BYTES = 8000  # k_cchPublishedDocumentDescriptionMax
+MAX_CHANGE_NOTE_BYTES = 8000  # k_cchPublishedDocumentChangeDescriptionMax
+MAX_TITLE_BYTES = 128  # k_cchPublishedDocumentTitleMax is 129 including the terminator
+UPLOADER = (
+    Path(_SCRIPTS).parent
+    / "uploader"
+    / "BaroWorkshopUpload"
+    / "bin"
+    / "Release"
+    / "net8.0"
+    / "BaroWorkshopUpload.exe"
+)
+ITEM_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id={}"
+
+
+@dataclass
+class Overrides:
+    """Per-mod choices given on the command line."""
+
+    description: Path | None = None
+    change_note: Path | None = None
+    preview: Path | None = None
+    tags: str | None = None
+    mod_dir: Path | None = None
+    visibility: str | None = None
+
+
+@dataclass
+class Plan:
+    """Everything one upload would send, plus the reasons it cannot go ahead."""
+
+    selector: str
+    text: layout.ModText | None = None
+    local: layout.LocalMod | None = None
+    title: str = ""
+    version: str = ""
+    workshop_id: str | None = None
+    description: Path | None = None
+    description_bytes: int = 0
+    change_note: Path | None = None
+    change_note_text: str = ""
+    tags: list[str] | None = None
+    preview: Path | None = None
+    gallery_dir: Path | None = None
+    gallery: list[Path] = field(default_factory=list)
+    visibility: str | None = None
+    game_version: str = ""
+    problems: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def new(self) -> bool:
+        """True when the mod has no Workshop item yet."""
+        return self.workshop_id is None
+
+    @property
+    def ok(self) -> bool:
+        """True when nothing stops this mod."""
+        return not self.problems
+
+
+def map_tags(text: str) -> tuple[list[str], list[str]]:
+    """Map comma-separated display names to the game's exact tags.
+
+    Returns (tags, unknown names). Matching ignores case and runs of spaces.
+    """
+    by_key = {t.casefold(): t for t in TAGS}
+    tags: list[str] = []
+    unknown: list[str] = []
+    for raw in text.split(","):
+        name = " ".join(raw.split())
+        if not name:
+            continue
+        tag = by_key.get(name.casefold())
+        if tag is None:
+            unknown.append(name)
+        elif tag not in tags:
+            tags.append(tag)
+    return tags, unknown
+
+
+def text_bytes(path: Path) -> bytes:
+    """Return a text file's bytes as sent to Steam: line endings kept, a UTF-8 BOM dropped."""
+    data = path.read_bytes()
+    return data[3:] if data.startswith(b"\xef\xbb\xbf") else data
+
+
+def _pick(
+    mod: layout.ModText, kind: str, version: str, new: bool, required: bool
+) -> tuple[layout.Draft | None, list[str], list[str]]:
+    """Pick the one draft of `kind` that fits; return (draft, problems, warnings)."""
+    drafts = [d for d in mod.drafts if d.kind == kind]
+    if new:
+        fits = [d for d in drafts if d.version is None or d.version == version]
+    else:
+        fits = [d for d in drafts if d.version == version]
+    others = [d for d in drafts if d not in fits]
+    warnings = [f"not used: {d.path.name}" for d in others]
+    if len(fits) > 1:
+        names = "; ".join(d.path.name for d in fits)
+        return (
+            None,
+            [
+                f"several {kind} files fit, pass --{kind.replace(' ', '-')} FILE: {names}"
+            ],
+            warnings,
+        )
+    if fits:
+        return fits[0], [], warnings
+    if not required:
+        return None, [], warnings
+    wrong = sorted({d.version for d in drafts if d.version and d.version != version})
+    if wrong:
+        return (
+            None,
+            [
+                f"version mismatch: {kind} for {', '.join(wrong)} but filelist modversion is {version}"
+            ],
+            warnings,
+        )
+    if any(d.kind == kind and d.version == version for d in mod.done):
+        return (
+            None,
+            [
+                f"the {kind} for {version} is already in done/: is {version} already published?"
+            ],
+            warnings,
+        )
+    want = (
+        f"{mod.prefix} - {kind} {version}.txt"
+        if not new
+        else f"{mod.prefix} - {kind}.txt"
+    )
+    return None, [f"no {kind} draft: expected {want} in {mod.folder}"], warnings
+
+
+def find_preview(
+    preview_root: Path, prefix: str, version: str, new: bool
+) -> Path | None:
+    """Return the preview image: `<prefix>.png` for a new mod, `<prefix> - <version>.png` for an update."""
+    stem = prefix if new else f"{prefix} - {version}"
+    for suffix in (".png", ".jpg", ".jpeg"):
+        candidate = preview_root / f"{stem}{suffix}"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _check_image(path: Path, what: str) -> list[str]:
+    if not path.is_file():
+        return [f"{what} {path} does not exist"]
+    if screens.image_kind(path) is None:
+        return [f"{what} {path} is not a PNG or JPEG"]
+    size = path.stat().st_size
+    if size >= screens.MAX_IMAGE_BYTES:
+        return [
+            f"{what} {path} is {size} bytes; Steam needs it under {screens.MAX_IMAGE_BYTES}"
+        ]
+    return []
+
+
+def plan_mod(
+    config: layout.Config,
+    selector: str,
+    mods: list[layout.LocalMod],
+    game_version: str,
+    overrides: Overrides | None = None,
+    game_is_running: bool = False,
+) -> Plan:
+    """Resolve one selector into a Plan, collecting every problem rather than stopping at the first."""
+    ov = overrides or Overrides()
+    plan = Plan(selector=selector, game_version=game_version)
+    if game_is_running:
+        plan.problems.append("Barotrauma is running: close the game before publishing")
+    try:
+        mod = layout.resolve_selector(Path(config["textRoot"]), selector)
+    except layout.LayoutError as err:
+        plan.problems.append(str(err))
+        return plan
+    plan.text = mod
+    plan.gallery_dir = screens.mod_folder(Path(config["screenshotRoot"]), mod)
+    try:
+        record = screens.load_published(plan.gallery_dir)
+    except layout.LayoutError as err:
+        plan.problems.append(str(err))
+        record = screens.PublishedRecord(workshopId=None, images=[])
+
+    if ov.mod_dir is not None:
+        found = [m for m in mods if m.folder.resolve() == ov.mod_dir.resolve()]
+        if not found and (ov.mod_dir / "filelist.xml").is_file():
+            found = [
+                m
+                for m in layout.local_mods(ov.mod_dir.parent)
+                if m.folder.resolve() == ov.mod_dir.resolve()
+            ]
+        if not found:
+            plan.problems.append(f"--mod-dir {ov.mod_dir} has no readable filelist.xml")
+            return plan
+    else:
+        found = layout.match_local_mod(mods, mod.name, record["workshopId"])
+    if len(found) != 1:
+        if found:
+            listed = "; ".join(
+                f"{m.folder} ({m.version or 'no version'}, id {m.workshop_id or 'none'})"
+                for m in found
+            )
+            plan.problems.append(
+                f"several LocalMods packages match {mod.name!r}, pass --mod-dir: {listed}"
+            )
+            if (
+                len({(m.version, m.workshop_id) for m in found}) == 1
+                and found[0].version
+            ):
+                # They agree on version and item, so the text can still be checked.
+                plan.version, plan.workshop_id = found[0].version, found[0].workshop_id
+                _pick_text(plan, mod, ov, version=plan.version)
+        else:
+            near = layout.near_matches(mods, mod.name)
+            hint = "; ".join(f"{m.folder.name} ({m.name})" for m in near) or "none"
+            plan.problems.append(
+                f"no LocalMods package is named {mod.name!r}; near matches: {hint}; pass --mod-dir"
+            )
+        return plan
+    local = found[0]
+    plan.local = local
+    plan.title = local.name
+    plan.version = local.version
+    plan.workshop_id = local.workshop_id
+    if not plan.title:
+        plan.problems.append(f"{local.folder / 'filelist.xml'} has no name")
+    elif len(plan.title.encode("utf-8")) > MAX_TITLE_BYTES:
+        plan.problems.append(f"title is over {MAX_TITLE_BYTES} bytes")
+    if not plan.version:
+        plan.problems.append(f"{local.folder / 'filelist.xml'} has no modversion")
+    elif ";" in plan.version or "=" in plan.version:
+        plan.problems.append(f"modversion {plan.version!r} may not contain ';' or '='")
+    if (
+        record["workshopId"]
+        and plan.workshop_id
+        and record["workshopId"] != plan.workshop_id
+    ):
+        plan.warnings.append(
+            f"{screens.PUBLISHED_FILE} records item {record['workshopId']} but filelist.xml has {plan.workshop_id}"
+        )
+    _pick_text(plan, mod, ov, version=plan.version)
+    _pick_images(plan, config, mod, ov, record)
+    if ov.visibility is not None:
+        plan.visibility = ov.visibility
+    elif plan.new:
+        plan.visibility = "public"
+    return plan
+
+
+def _pick_text(plan: Plan, mod: layout.ModText, ov: Overrides, version: str) -> None:
+    new = plan.new
+    desc_draft: layout.Draft | None = None
+    if ov.description is not None:
+        plan.description = ov.description
+        desc_draft = layout.parse_draft(ov.description)
+    else:
+        desc_draft, problems, warnings = _pick(
+            mod, "description", version, new, required=new
+        )
+        plan.problems += problems
+        plan.warnings += warnings
+        plan.description = desc_draft.path if desc_draft else None
+    if plan.description is not None:
+        try:
+            plan.description_bytes = len(text_bytes(plan.description))
+        except OSError as err:
+            plan.problems.append(f"cannot read {plan.description}: {err}")
+        else:
+            if plan.description_bytes > MAX_DESCRIPTION_BYTES:
+                plan.problems.append(
+                    f"description is {plan.description_bytes} bytes (CRLF counted); Steam allows {MAX_DESCRIPTION_BYTES}"
+                )
+            elif plan.description_bytes == 0:
+                plan.problems.append(f"{plan.description.name} is empty")
+    if ov.change_note is not None:
+        plan.change_note = ov.change_note
+    else:
+        note_draft, problems, warnings = _pick(
+            mod, "change note", version, new, required=True
+        )
+        plan.problems += problems
+        plan.warnings += warnings
+        plan.change_note = note_draft.path if note_draft else None
+    if plan.change_note is not None:
+        try:
+            raw = text_bytes(plan.change_note)
+        except OSError as err:
+            plan.problems.append(f"cannot read {plan.change_note}: {err}")
+        else:
+            plan.change_note_text = raw.decode("utf-8", errors="replace")
+            if not plan.change_note_text.strip():
+                plan.problems.append(f"change note {plan.change_note.name} is empty")
+            elif len(raw) > MAX_CHANGE_NOTE_BYTES:
+                plan.problems.append(
+                    f"change note is {len(raw)} bytes; Steam allows {MAX_CHANGE_NOTE_BYTES}"
+                )
+            named = re.match(rf"\s*({layout.VERSION})\s*:", plan.change_note_text)
+            if named is not None and named.group(1) != version:
+                plan.warnings.append(
+                    f"the change note text starts with {named.group(1)} but modversion is {version}"
+                )
+    tag_text = (
+        ov.tags if ov.tags is not None else (desc_draft.tags if desc_draft else None)
+    )
+    if tag_text is not None:
+        tags, unknown = map_tags(tag_text)
+        if unknown:
+            plan.problems.append(
+                f"unknown tag(s): {', '.join(unknown)}; allowed: {', '.join(TAGS)}"
+            )
+        plan.tags = tags
+    elif new:
+        plan.warnings.append(
+            "no tags: the description file name carries none and --tags was not given"
+        )
+
+
+def _pick_images(
+    plan: Plan,
+    config: layout.Config,
+    mod: layout.ModText,
+    ov: Overrides,
+    record: screens.PublishedRecord,
+) -> None:
+    plan.preview = ov.preview or find_preview(
+        Path(config["previewRoot"]), mod.prefix, plan.version, plan.new
+    )
+    if plan.preview is not None:
+        plan.problems += _check_image(plan.preview, "preview")
+    elif plan.new:
+        plan.problems.append(
+            f"no preview: expected {Path(config['previewRoot']) / (mod.prefix + '.png')}"
+        )
+    if plan.gallery_dir is None:
+        return
+    plan.gallery = screens.unpublished(plan.gallery_dir, record)
+    try:
+        import PIL  # noqa: F401
+
+        have_pillow = True
+    except ImportError:
+        have_pillow = False
+    for image in plan.gallery:
+        size = image.stat().st_size
+        if size < screens.MAX_IMAGE_BYTES and screens.image_kind(image) is not None:
+            continue
+        if have_pillow:
+            plan.warnings.append(
+                f"{image.name} ({size} bytes) will be shrunk to a JPEG copy under 1 MB"
+            )
+        else:
+            plan.problems.append(f"{image} is {size} bytes: {screens.PILLOW_HINT}")
+
+
+def format_plan(plan: Plan) -> list[str]:
+    """Return the plan as printable lines."""
+    head = plan.text.prefix if plan.text else plan.selector
+    lines = [f"== {head}: {'READY' if plan.ok else 'STOPPED'}"]
+    if plan.local is not None:
+        kind = (
+            "new item"
+            if plan.new
+            else f"update of {plan.workshop_id} ({ITEM_URL.format(plan.workshop_id)})"
+        )
+        lines += [
+            f"  LocalMods:    {plan.local.folder}",
+            f"  title:        {plan.title}",
+            f"  version:      {plan.version} ({kind})",
+            f"  game version: {plan.game_version}",
+        ]
+    if plan.description is not None:
+        lines.append(
+            f"  description:  {plan.description.name} ({plan.description_bytes} bytes)"
+        )
+    elif plan.local is not None:
+        lines.append(f"  description:  {'none' if plan.new else 'unchanged'}")
+    if plan.change_note is not None:
+        lines.append(f"  change note:  {plan.change_note.name}")
+        lines += [f"      | {line}" for line in plan.change_note_text.splitlines()]
+    if plan.local is not None:
+        unset = "none" if plan.new else "unchanged"
+        lines.append(
+            f"  tags:         {', '.join(plan.tags) if plan.tags is not None else unset}"
+        )
+        lines.append(f"  preview:      {plan.preview or 'unchanged'}")
+        gallery = (
+            ", ".join(f"{p.name} ({p.stat().st_size} bytes)" for p in plan.gallery)
+            or "none"
+        )
+        lines.append(f"  gallery:      {gallery}")
+        lines.append(f"  visibility:   {plan.visibility or 'unchanged'}")
+    lines += [f"  warning: {w}" for w in plan.warnings]
+    lines += [f"  STOP: {p}" for p in plan.problems]
+    return lines
+
+
+def build_job(
+    plan: Plan, gallery: list[Path], language: str = "english"
+) -> dict[str, Any]:
+    """Return the uploader's job: the shape BaroWorkshopUpload's `publish --job` reads."""
+    if plan.local is None or plan.change_note is None:
+        raise ValueError("plan is not ready")
+    return {
+        "localModDir": str(plan.local.folder),
+        "workshopId": plan.workshop_id,
+        "title": plan.title,
+        "descriptionFile": str(plan.description) if plan.description else None,
+        "changeNoteFile": str(plan.change_note),
+        "tags": plan.tags,
+        "previewFile": str(plan.preview) if plan.preview else None,
+        "galleryFiles": [str(p) for p in gallery],
+        "visibility": plan.visibility,
+        "gameVersion": plan.game_version,
+        "modVersion": plan.version,
+        "language": language,
+    }
+
+
+_PROLOG = re.compile(r"\A(?:\ufeff|\s|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>]*>)*", re.DOTALL)
+_START_TAG = re.compile(
+    r"<(?P<tag>[\w:.-]+)(?P<attrs>(?:\s+[\w:.-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))*)(?P<tail>\s*/?>)"
+)
+_ATTR = re.compile(
+    r"(?P<lead>\s+)(?P<name>[\w:.-]+)(?P<eq>\s*=\s*)(?P<q>[\"'])(?P<value>.*?)(?P=q)",
+    re.DOTALL,
+)
+
+
+def _escape(value: str, quote: str) -> str:
+    out = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return out.replace(quote, "&quot;" if quote == '"' else "&apos;")
+
+
+def set_root_attributes(
+    xml_text: str, values: dict[str, str], remove: tuple[str, ...] = ()
+) -> str:
+    """Set and remove attributes on the root element's start tag only, leaving the rest byte for byte.
+
+    Names match case-insensitively; an existing attribute keeps its place, quote style and spelling;
+    a new one is added after the last attribute. Raises ValueError when no root start tag is found.
+    """
+    start = _PROLOG.match(xml_text)
+    pos = start.end() if start else 0
+    tag = _START_TAG.match(xml_text, pos)
+    if tag is None:
+        raise ValueError("no root element start tag")
+    pending = {k.lower(): (k, v) for k, v in values.items()}
+    drop = {r.lower() for r in remove}
+    pieces = []
+    for attr in _ATTR.finditer(tag.group("attrs")):
+        key = attr.group("name").lower()
+        if key in drop:
+            continue
+        if key in pending:
+            _, value = pending.pop(key)
+            q = attr.group("q")
+            pieces.append(
+                f"{attr.group('lead')}{attr.group('name')}{attr.group('eq')}{q}{_escape(value, q)}{q}"
+            )
+        else:
+            pieces.append(attr.group(0))
+    for name, value in pending.values():
+        pieces.append(f' {name}="{_escape(value, chr(34))}"')
+    new_tag = f"<{tag.group('tag')}{''.join(pieces)}{tag.group('tail')}"
+    return xml_text[: tag.start()] + new_tag + xml_text[tag.end() :]
+
+
+def rewrite_local_filelist(
+    path: Path, workshop_id: str, mod_version: str, game_version: str
+) -> None:
+    """After a successful upload, update LocalMods' filelist.xml as the game does (PublishTab.cs:535-598).
+
+    Sets modversion, steamworkshopid and gameversion and drops expectedhash and installtime
+    (ModProject.DiscardHashAndInstallTime). Every other byte, the BOM and line endings included,
+    is kept. Written atomically.
+    """
+    data = path.read_bytes()
+    bom = data.startswith(b"\xef\xbb\xbf")
+    text = data[3 if bom else 0 :].decode("utf-8")
+    text = set_root_attributes(
+        text,
+        {
+            "modversion": mod_version,
+            "steamworkshopid": workshop_id,
+            "gameversion": game_version,
+        },
+        remove=("expectedhash", "installtime"),
+    )
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
+    os.replace(tmp, path)
+
+
+def move_to_done(files: list[Path], folder: Path) -> list[str]:
+    """Move used drafts that sit in the mod's text folder into its done/ folder.
+
+    Returns one line per file. A file already in done/ under the same name is left where it is.
+    """
+    done = folder / "done"
+    lines = []
+    for path in files:
+        if path.parent.resolve() != folder.resolve():
+            lines.append(f"left {path} where it is (not in {folder.name})")
+            continue
+        target = done / path.name
+        if target.exists():
+            lines.append(f"left {path.name}: done/ already has a file of that name")
+            continue
+        done.mkdir(exist_ok=True)
+        shutil.move(str(path), str(target))
+        lines.append(f"moved {path.name} to done/")
+    return lines
+
+
+def game_running() -> bool:
+    """Return True when a Barotrauma.exe (or Linux/macOS Barotrauma) process is running."""
+    if os.name == "nt":
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq Barotrauma.exe", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        return "barotrauma.exe" in out.stdout.lower()
+    out = subprocess.run(
+        ["ps", "-A", "-o", "comm="],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    return any(
+        Path(line.strip()).name.lower() == "barotrauma"
+        for line in out.stdout.splitlines()
+    )
+
+
+def run_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+    """Run the uploader, letting its progress text through, and return its JSON result line."""
+    if not exe.is_file():
+        return {
+            "ok": False,
+            "error": f"uploader not built: {exe} (see SKILL.md, 'Build the uploader')",
+        }
+    sys.stdout.flush()  # keep our lines ahead of the uploader's progress text
+    proc = subprocess.run(
+        [str(exe), *args],
+        cwd=str(exe.parent),
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    for line in reversed(proc.stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                result: dict[str, Any] = json.loads(line)
+            except ValueError:
+                continue
+            result.setdefault("ok", False)
+            return result
+    return {
+        "ok": False,
+        "error": f"uploader exited {proc.returncode} without a result line",
+    }
+
+
+def published_version(check: dict[str, Any]) -> str | None:
+    """Return modversion from a check result's item metadata ("gameversion=X;modversion=Y")."""
+    meta = (check.get("item") or {}).get("metadata") or ""
+    for part in str(meta).split(";"):
+        key, _, value = part.partition("=")
+        if key.strip() == "modversion":
+            return value.strip() or None
+    return None
+
+
+def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
+    """Upload one ready plan and do the after-steps. Returns True on success."""
+    if plan.local is None or plan.text is None:
+        raise ValueError("plan is not ready")
+    if not plan.new:
+        check = run_uploader(exe, ["check", "--item", str(plan.workshop_id)])
+        if not check.get("ok"):
+            print(
+                f"  STOP: cannot read item {plan.workshop_id}: {check.get('error', check)}"
+            )
+            return False
+        current = published_version(check)
+        if current == plan.version:
+            print(f"  warning: the Workshop item already says modversion {current}")
+    with tempfile.TemporaryDirectory(prefix="baro-publish-") as tmp:
+        try:
+            gallery = screens.prepare(plan.gallery, Path(tmp) / "gallery")
+        except screens.PrepareError as err:
+            print(f"  STOP: {err}")
+            return False
+        job_path = Path(tmp) / "job.json"
+        job_path.write_text(
+            json.dumps(build_job(plan, gallery), indent=2), encoding="utf-8"
+        )
+        result = run_uploader(exe, ["publish", "--job", str(job_path)])
+    workshop_id = str(result.get("workshopId") or plan.workshop_id or "")
+    if not result.get("ok"):
+        print(f"  FAILED: {result.get('result') or result.get('error') or result}")
+        if result.get("created") and workshop_id:
+            print(
+                f"  The item {workshop_id} was created and its id written to filelist.xml. To retry, pass the "
+                "same files: --description, --change-note and --visibility (it is now an update)."
+            )
+        return False
+    rewrite_local_filelist(
+        plan.local.folder / "filelist.xml", workshop_id, plan.version, plan.game_version
+    )
+    print(f"  filelist.xml: modversion {plan.version}, steamworkshopid {workshop_id}")
+    used = [p for p in (plan.description, plan.change_note) if p is not None]
+    for line in move_to_done(used, plan.text.folder):
+        print(f"  {line}")
+    if plan.gallery_dir is not None and (plan.gallery or plan.new):
+        screens.record_published(plan.gallery_dir, workshop_id, plan.gallery, now)
+    print(f"  published: {ITEM_URL.format(workshop_id)}")
+    if result.get("needsLegalAgreement"):
+        print(
+            "  Steam hides the item until you accept the Workshop legal agreement: open the link above."
+        )
+    return True
+
+
+def check_steam(plans: list[Plan], exe: Path) -> int:
+    """Print each update's current Workshop state (read-only). Returns the exit code."""
+    code = 0
+    targets = [p for p in plans if p.workshop_id]
+    if not targets:
+        result = run_uploader(exe, ["check"])
+        print(json.dumps(result))
+        return 0 if result.get("ok") else 1
+    for plan in targets:
+        result = run_uploader(exe, ["check", "--item", str(plan.workshop_id)])
+        head = plan.text.prefix if plan.text else plan.selector
+        if not result.get("ok"):
+            print(f"== {head}: check failed: {result.get('error', result)}")
+            code = 1
+            continue
+        item = result.get("item") or {}
+        current = published_version(result)
+        print(f"== {head}: item {plan.workshop_id} '{item.get('title')}'")
+        print(
+            f"  tags: {', '.join(item.get('tags') or [])}; visibility: {item.get('visibility')}"
+        )
+        print(
+            f"  published modversion: {current or '?'}; LocalMods modversion: {plan.version}"
+        )
+        if current == plan.version:
+            print("  warning: this version is already published")
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the publish command line."""
+    layout.use_utf8_output()
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "selectors", nargs="+", metavar="SEL", help="mods to publish, e.g. 10 14 06d"
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help=f"config file (default: {layout.default_config_path()})",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--yes", action="store_true", help="upload (the default is a dry run)"
+    )
+    mode.add_argument(
+        "--only-check-steam",
+        action="store_true",
+        help="read the current Workshop items, no upload",
+    )
+    parser.add_argument(
+        "--description", type=Path, help="description file to use (one SEL only)"
+    )
+    parser.add_argument(
+        "--change-note", type=Path, help="change note file to use (one SEL only)"
+    )
+    parser.add_argument(
+        "--preview", type=Path, help="preview image to set (one SEL only)"
+    )
+    parser.add_argument("--tags", help='tags to set, e.g. "Item, QOL" (one SEL only)')
+    parser.add_argument(
+        "--mod-dir", type=Path, help="LocalMods folder to upload (one SEL only)"
+    )
+    parser.add_argument(
+        "--visibility", choices=VISIBILITIES, help="set visibility (one SEL only)"
+    )
+    parser.add_argument(
+        "--uploader",
+        type=Path,
+        default=UPLOADER,
+        help=f"uploader exe (default: {UPLOADER})",
+    )
+    args = parser.parse_args(argv)
+    ov = Overrides(
+        args.description,
+        args.change_note,
+        args.preview,
+        args.tags,
+        args.mod_dir,
+        args.visibility,
+    )
+    if len(args.selectors) > 1 and any(v is not None for v in vars(ov).values()):
+        parser.error(
+            "--description, --change-note, --preview, --tags, --mod-dir and --visibility need exactly one SEL"
+        )
+    try:
+        config = layout.load_config(args.config)
+        mods = layout.local_mods(Path(config["localMods"]))
+        game_version = layout.installed_game_version(Path(config["gameDir"]))
+    except layout.LayoutError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
+    running = game_running()
+    plans = [
+        plan_mod(config, sel, mods, game_version, ov, game_is_running=running)
+        for sel in args.selectors
+    ]
+    for plan in plans:
+        print("\n".join(format_plan(plan)))
+    if args.only_check_steam:
+        if running:
+            print(
+                "error: Barotrauma is running; close it before talking to Steam",
+                file=sys.stderr,
+            )
+            return 1
+        return check_steam(plans, args.uploader)
+    if not args.yes:
+        ready = sum(p.ok for p in plans)
+        print(
+            f"\ndry run: {ready} of {len(plans)} ready; nothing was uploaded (add --yes to publish)"
+        )
+        return 0 if ready == len(plans) else 1
+    code = 0 if all(p.ok for p in plans) else 1
+    for plan in plans:
+        if not plan.ok:
+            continue
+        print(f"\n== publishing {plan.text.prefix if plan.text else plan.selector}")
+        if game_running():
+            print("  STOP: Barotrauma is running: close the game before publishing")
+            code = 1
+            continue
+        if not publish_one(plan, args.uploader, datetime.now().astimezone()):
+            code = 1
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
