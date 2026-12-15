@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import re
 import shutil
@@ -60,6 +59,8 @@ MAX_DESCRIPTION_BYTES = 8000  # k_cchPublishedDocumentDescriptionMax
 MAX_CHANGE_NOTE_BYTES = 8000  # k_cchPublishedDocumentChangeDescriptionMax
 MAX_TITLE_BYTES = 128  # k_cchPublishedDocumentTitleMax is 129 including the terminator
 DEFAULT_TIMEOUT_MINUTES = 60.0
+MIN_TIMEOUT_MINUTES = 1.0
+MAX_TIMEOUT_MINUTES = 1440.0
 UPLOADER = (
     Path(_SCRIPTS).parent
     / "uploader"
@@ -468,8 +469,9 @@ def _pick_images(
             from PIL import Image
 
             try:
+                # Decode it all, as screens._shrink will; verify() skips JPEG data.
                 with Image.open(image) as opened:
-                    opened.verify()
+                    opened.convert("RGB")
             except (
                 OSError,
                 ValueError,
@@ -1048,11 +1050,13 @@ def main(argv: list[str] | None = None) -> int:
         "--timeout-minutes",
         type=float,
         default=DEFAULT_TIMEOUT_MINUTES,
-        help=f"minutes to wait for each Steam call (default: {DEFAULT_TIMEOUT_MINUTES:g})",
+        help=f"minutes to wait for each Steam call, {MIN_TIMEOUT_MINUTES:g} to {MAX_TIMEOUT_MINUTES:g} (default: {DEFAULT_TIMEOUT_MINUTES:g})",
     )
     args = parser.parse_args(argv)
-    if not math.isfinite(args.timeout_minutes) or args.timeout_minutes <= 0:
-        parser.error("--timeout-minutes must be a positive number")
+    if not MIN_TIMEOUT_MINUTES <= args.timeout_minutes <= MAX_TIMEOUT_MINUTES:
+        parser.error(
+            f"--timeout-minutes must be {MIN_TIMEOUT_MINUTES:g} to {MAX_TIMEOUT_MINUTES:g}"
+        )
     ov = Overrides(
         args.description.resolve() if args.description is not None else None,
         args.change_note.resolve() if args.change_note is not None else None,

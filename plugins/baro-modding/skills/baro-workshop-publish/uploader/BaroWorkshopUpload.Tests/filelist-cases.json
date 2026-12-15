@@ -44,5 +44,17 @@
     ],
     "remove": ["expectedhash", "installtime"],
     "expected": "<!-- header -->\r\n<contentpackage\r\n  name = \"Base &amp; Core\"\r\n  modversion = \"1.0.1\" steamworkshopid=\"77\">\r\n  <Item file=\"%ModDir%/a.xml\" />\r\n</contentpackage>\r\n"
+  },
+  {
+    "name": "after_upload_local_rewrite_with_bom",
+    "bom": true,
+    "input": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<contentpackage name=\"Supply Lines\" modversion=\"0.1.0\" corepackage=\"False\" gameversion=\"1.15.34.1\" expectedhash=\"abc\" installtime=\"133\">\r\n  <Item file=\"%ModDir%/Items/a.xml\" />\r\n</contentpackage>\r\n",
+    "values": [
+      ["modversion", "0.1.1"],
+      ["steamworkshopid", "42"],
+      ["gameversion", "1.15.38.1"]
+    ],
+    "remove": ["expectedhash", "installtime"],
+    "expected": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<contentpackage name=\"Supply Lines\" modversion=\"0.1.1\" corepackage=\"False\" gameversion=\"1.15.38.1\" steamworkshopid=\"42\">\r\n  <Item file=\"%ModDir%/Items/a.xml\" />\r\n</contentpackage>\r\n"
   }
 ]

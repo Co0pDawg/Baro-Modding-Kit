@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import builtins
+import io
 import json
 import os
+import random
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -833,6 +836,30 @@ def test_unreadable_gallery_image_stops_plan_and_only_fails_that_mod(
     assert "STOP:" in capsys.readouterr().out
 
 
+def test_truncated_large_jpeg_stops_the_dry_run(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    image_mod = pytest.importorskip("PIL.Image")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    _new_mod(desk)
+    noise = random.Random(7).randbytes(1600 * 1200 * 3)
+    buffer = io.BytesIO()
+    image_mod.frombytes("RGB", (1600, 1200), noise).save(
+        buffer, format="JPEG", quality=95
+    )
+    data = buffer.getvalue()
+    assert len(data) >= screens.MAX_IMAGE_BYTES
+    shots = desk.shots / "18 Supply Lines"
+    shots.mkdir()
+    cut = data[: len(data) * 6 // 10]
+    assert len(cut) >= screens.MAX_IMAGE_BYTES  # still needs a shrink, so it is decoded
+    (shots / "cut.jpg").write_bytes(cut)
+    assert publish.main(["18", "--config", str(desk.config_path)]) == 1
+    out = capsys.readouterr().out
+    assert "== 18 Supply Lines: STOPPED" in out
+    assert f"unreadable gallery image {shots / 'cut.jpg'}" in out
+
+
 def test_relative_paths_resolved_from_another_cwd(
     desk: Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -894,6 +921,42 @@ def test_relative_paths_resolved_from_another_cwd(
     assert str(rel_prev.resolve()) in hint
 
 
+def test_relative_config_folders_give_absolute_job_paths(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _new_mod(desk)
+    shots = desk.shots / "18 Supply Lines"
+    shots.mkdir()
+    (shots / "a.jpg").write_bytes(b"\xff\xd8\xff" + b"1" * 10)
+    config = json.loads(desk.config_path.read_text(encoding="utf-8"))
+    config.update(
+        localMods="Barotrauma/LocalMods",
+        textRoot="Workshop Text",
+        previewRoot="Workshop Previews",
+        screenshotRoot="Workshop Screenshots",
+    )
+    desk.config_path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.chdir(desk.root)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    jobs: list[dict[str, Any]] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        jobs.append(json.loads(Path(args[2]).read_text(encoding="utf-8")))
+        return {"ok": True, "workshopId": "77", "created": True}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.main(["18", "--yes", "--config", "config.json"]) == 0
+    job = jobs[0]
+    assert job["localModDir"] == str((desk.local / "SupplyLines").resolve())
+    text = (desk.text / "18 Supply Lines").resolve()
+    assert job["descriptionFile"] == str(
+        text / "18 Supply Lines - description (Gameplay mechanics, QOL).txt"
+    )
+    assert job["changeNoteFile"] == str(text / "18 Supply Lines - change note.txt")
+    assert job["previewFile"] == str((desk.previews / "18 Supply Lines.png").resolve())
+    assert job["galleryFiles"] == [str((shots / "a.jpg").resolve())]
+
+
 def test_main_unexpected_exception_fails_only_that_mod(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -937,6 +1000,66 @@ def test_rewrite_local_filelist_write_failure_cleans_dot_tmp(
     assert not (tmp_path / ".filelist.xml.tmp").exists()
 
 
+def test_rewrite_local_filelist_writes_a_dot_named_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "filelist.xml"
+    path.write_text(
+        '<contentpackage name="Mod" modversion="1.0.0" />', encoding="utf-8"
+    )
+    real_replace = os.replace
+    moved: list[str] = []
+
+    def record(src: Path, dst: Path) -> None:
+        moved.append(Path(src).name)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(publish.os, "replace", record)
+    publish.rewrite_local_filelist(path, "42", "1.0.1", GAME_VERSION)
+    assert moved == [".filelist.xml.tmp"]
+    assert layout.filelist_attrs(path)["steamworkshopid"] == "42"
+
+
+def test_temp_cleanup_error_after_upload_still_runs_the_after_steps(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _new_mod(desk)
+    plan = _plan(desk, "18")
+    assert plan.ok, plan.problems
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: {"ok": True, "workshopId": "42", "created": True},
+    )
+    real_rmtree = shutil.rmtree
+
+    def locked_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        # Clean up for real, then report a file still held open (an AV scanner, say)
+        # through the handler TemporaryDirectory passes (onexc from 3.12, onerror before).
+        real_rmtree(path, ignore_errors=True)
+        try:
+            raise OSError("job.json is in use")
+        except OSError as err:
+            if kwargs.get("onexc") is not None:
+                kwargs["onexc"](os.unlink, str(path), err)
+            elif kwargs.get("onerror") is not None:
+                kwargs["onerror"](os.unlink, str(path), sys.exc_info())
+            else:
+                raise
+
+    monkeypatch.setattr(shutil, "rmtree", locked_rmtree)
+    assert publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
+    monkeypatch.undo()
+    attrs = layout.filelist_attrs(desk.local / "SupplyLines" / "filelist.xml")
+    assert attrs["steamworkshopid"] == "42"
+    assert sorted(
+        p.name for p in (desk.text / "18 Supply Lines" / "done").iterdir()
+    ) == [
+        "18 Supply Lines - change note.txt",
+        "18 Supply Lines - description (Gameplay mechanics, QOL).txt",
+    ]
+
+
 def test_shared_filelist_cases_match_expected_bytes(tmp_path: Path) -> None:
     fixture = (
         PUBLISH_SCRIPTS.parent
@@ -945,20 +1068,31 @@ def test_shared_filelist_cases_match_expected_bytes(tmp_path: Path) -> None:
         / "filelist-cases.json"
     )
     cases = json.loads(fixture.read_text(encoding="utf-8"))
-    assert cases
+    rewrite_keys = ["modversion", "steamworkshopid", "gameversion"]
+    rewritten = 0
     for case in cases:
-        preamble = b"\xef\xbb\xbf" if case["bom"] else b""
-        path = tmp_path / f"{case['name']}.xml"
-        path.write_bytes(preamble + case["input"].encode("utf-8"))
-        data = path.read_bytes()
-        bom = data.startswith(b"\xef\xbb\xbf")
-        text = data[3 if bom else 0 :].decode("utf-8")
         edited = publish.set_root_attributes(
-            text, dict(case["values"]), tuple(case["remove"])
+            case["input"], dict(case["values"]), tuple(case["remove"])
         )
-        actual_bytes = (b"\xef\xbb\xbf" if bom else b"") + edited.encode("utf-8")
-        expected_bytes = preamble + case["expected"].encode("utf-8")
-        assert actual_bytes == expected_bytes, case["name"]
+        assert edited == case["expected"], case["name"]
+        values = dict(case["values"])
+        if list(values) == rewrite_keys and case["remove"] == [
+            "expectedhash",
+            "installtime",
+        ]:
+            preamble = b"\xef\xbb\xbf" if case["bom"] else b""
+            path = tmp_path / case["name"] / "filelist.xml"
+            path.parent.mkdir()
+            path.write_bytes(preamble + case["input"].encode("utf-8"))
+            publish.rewrite_local_filelist(
+                path,
+                values["steamworkshopid"],
+                values["modversion"],
+                values["gameversion"],
+            )
+            assert path.read_bytes() == preamble + case["expected"].encode("utf-8")
+            rewritten += 1
+    assert len(cases) >= 5 and rewritten >= 1
 
 
 def test_csharp_parity_constants() -> None:
@@ -1301,15 +1435,30 @@ def test_stop_repeats_keys_on_workshop_id_and_local_folder(desk: Desk) -> None:
     assert a.ok and any("same mod as selector 'a'" in p for p in b.problems)
 
 
-def test_timeout_minutes_validation(desk: Desk) -> None:
-    with pytest.raises(SystemExit):
+@pytest.mark.parametrize("value", ["0", "-2", "0.5", "1440.5", "nan", "inf"])
+def test_timeout_minutes_out_of_range_is_a_usage_error(
+    desk: Desk, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
         publish.main(
-            ["18", "--timeout-minutes", "0", "--config", str(desk.config_path)]
+            ["18", "--timeout-minutes", value, "--config", str(desk.config_path)]
         )
-    with pytest.raises(SystemExit):
+    assert exc.value.code == 2
+    assert "--timeout-minutes must be 1 to 1440" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["1", "1440"])
+def test_timeout_minutes_bounds_are_accepted(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    _new_mod(desk)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    assert (
         publish.main(
-            ["18", "--timeout-minutes", "-2", "--config", str(desk.config_path)]
+            ["18", "--timeout-minutes", value, "--config", str(desk.config_path)]
         )
+        == 0
+    )
 
 
 def test_override_flags_visibility_preview_and_mod_dir(desk: Desk) -> None:
