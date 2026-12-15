@@ -102,3 +102,13 @@ def test_game_folder_from_environment(
 def test_default_state_is_per_user_not_per_folder() -> None:
     assert Path(game_version.DEFAULT_STATE).is_absolute()
     assert Path(game_version.DEFAULT_STATE).parent.parent == Path.home()
+
+
+def test_save_refuses_a_file_that_is_not_a_saved_state(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    game = _game(tmp_path / "game")
+    for content in ("my notes", '["a list"]', '{"other": 1}'):
+        notes = tmp_path / "notes.json"
+        notes.write_text(content, encoding="utf-8")
+        code, _, err = _run(capsys, game, "--state", notes, "--save")
+        assert code == 2 and "cannot write" in err
+        assert notes.read_text(encoding="utf-8") == content

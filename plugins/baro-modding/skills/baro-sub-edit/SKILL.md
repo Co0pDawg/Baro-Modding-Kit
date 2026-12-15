@@ -20,9 +20,9 @@ A `.sub` is gzip-compressed XML. Change it with small scripts, check every chang
 | `sub.py route work.xml -o routed.xml` | Redraws those wires in right angles along the sub's existing wire lines |
 | `sub.py pack work.xml -o My-new.sub` | Packs the XML back into a `.sub` |
 
-- It never replaces a file unless you pass `--force`, and then it keeps a dated backup.
+- It never replaces a file unless you pass `--force`, and then it keeps a dated backup beside it. Move those backups out of a mod's folder before you publish.
 - If the sub uses items from mods, add `--mod "<mod folder>"` once for each mod. Without it those items are reported as unknown. The sub must also list each mod in its `requiredcontentpackages`.
-- `check` reads every item in the game first. Add `--prefabs cache.json` to keep the result for next time; it is rebuilt when the game version changes.
+- `check` reads every item in the game first. Add `--prefabs cache.json` to keep the result for next time; that file is rebuilt in place when the game version changes, and any other existing file is refused.
 - Exit codes: 0 fine, 1 problems found, 2 the file or command was wrong.
 - Known gap: a mod's own component inside a circuit box is reported as a failure even when it is fine.
 

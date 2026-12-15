@@ -157,3 +157,22 @@ def test_pack_refuses_an_output_that_is_not_a_sub(tmp_path: Path, capsys: pytest
     code, _, err = _run(capsys, "pack", xml_path, "-o", tmp_path / "boat.zip")
     assert code == 2 and "boat.zip" in err
     assert not (tmp_path / "boat.zip").exists()
+
+
+def test_unpack_refuses_to_write_xml_as_a_sub(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    original = tmp_path / "boat.sub"
+    subfile.write_sub(original, CLEAN_SUB)
+    code, _, err = _run(capsys, "unpack", original, "-o", tmp_path / "other.sub")
+    assert code == 2 and "other.sub" in err
+    assert not (tmp_path / "other.sub").exists()
+
+
+@pytest.mark.parametrize(("old", "new", "shown"), [('ID="2"', 'ID="2x"', "ID='2x' on <Item>"), ('w="11"', 'w="1l"', "w='1l' on <link>")])
+def test_an_id_that_is_not_a_number_is_one_error_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cache: Path, old: str, new: str, shown: str
+) -> None:
+    path = tmp_path / "boat.xml"
+    path.write_text(CLEAN_SUB.replace(old, new, 1), encoding="utf-8")
+    for args in (("check", path, "--prefabs", cache), ("diff", path, path), ("channels", path)):
+        code, _, err = _run(capsys, *args)
+        assert code == 2 and shown in err

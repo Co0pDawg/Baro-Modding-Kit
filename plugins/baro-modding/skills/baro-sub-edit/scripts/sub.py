@@ -8,7 +8,8 @@ Subcommands:
                                  valve links and circuit boxes against the game's prefabs.
                                  --mod: a mod whose items the sub uses (it must be named in
                                  requiredcontentpackages by its name or an altname).
-                                 --prefabs: a cache, reused while the game folder and version match.
+                                 --prefabs: a cache, reused while the game folder and version match
+                                 and rebuilt in place otherwise. Any other existing file is refused.
   diff BEFORE AFTER              Print every difference: entities added, removed or moved, settings,
                                  connections, links, redrawn wires, circuit boxes, and anything else.
                                  Entities are matched by content, so renumbered IDs are not a change.
@@ -16,7 +17,7 @@ Subcommands:
   route IN [-o OUT]              Redraw the long diagonal wires as right-angle paths along
                                  the sub's own wire channels.
 
-Every command that writes refuses to replace an existing file unless --force is given; with
+Every command that writes its output refuses to replace an existing file unless --force is given; with
 --force the old file is first copied to <name>.<timestamp>.bak. Writes are atomic.
 The game folder comes from --game or the BAROTRAUMA_DIR environment variable.
 
@@ -80,6 +81,11 @@ def _read_sub_xml(path: Path | str) -> str:
         raise InputError(f"{path} is not well-formed XML: {err}") from err
     if root.tag != "Submarine":
         raise InputError(f"{path} is not a submarine: its root element is <{root.tag}>")
+    for elem in root.iter():
+        for attr in ("ID", "w"):
+            value = elem.get(attr) if attr == "ID" or elem.tag == "link" else None
+            if value is not None and not (value.isascii() and value.isdigit()):
+                raise InputError(f"{path}: {attr}={value!r} on <{elem.tag}> is not a number")
     return text
 
 
@@ -114,6 +120,9 @@ def cmd_unpack(args: argparse.Namespace) -> int:
     """Decompress a `.sub` into its XML text."""
     src = Path(args.input)
     out = Path(args.output) if args.output else src.with_suffix(".xml")
+    if out.suffix.lower() == ".sub":
+        print(f"error: unpack writes plain XML, which the game can't load as {out.name}", file=sys.stderr)
+        return 2
     text = subfile.read_sub(src)
     _read_sub_xml(src)
     _write(out, text.encode("utf-8"), args.force)

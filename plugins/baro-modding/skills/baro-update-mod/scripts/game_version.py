@@ -61,10 +61,13 @@ def load_state(path):
 
 
 def save_state(path, versions):
-    """Write {"versions": ...} atomically, keeping the previous file as <path>.bak."""
+    """Write {"versions": ...} atomically, keeping the previous record as <path>.bak.
+
+    Raises ValueError when the path holds anything but a saved state, so a mistyped
+    --state never replaces a user's file."""
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
-    if os.path.exists(path):
+    if load_state(path) is not None:
         shutil.copy2(path, path + ".bak")
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
@@ -131,7 +134,7 @@ def main(argv=None):
     if args.save:
         try:
             save_state(args.state, current)
-        except OSError as ex:
+        except (OSError, ValueError) as ex:
             print(f"error: cannot write {args.state}: {ex}", file=sys.stderr)
             return 2
         print(f"saved: {describe(current)}")

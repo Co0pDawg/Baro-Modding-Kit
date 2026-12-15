@@ -207,6 +207,7 @@ def test_a_moved_linked_sub_is_still_compared_inside() -> None:
     assert "'0,-500' -> '16,-500'" in text
     assert "'50,0,16,16' -> '60,0,16,16'" in text
     assert "Entities removed" not in text
+    assert "Other differences" not in text and "#None" not in text
 
 
 def test_duplicates_at_one_spot_pair_by_their_settings() -> None:
@@ -233,3 +234,24 @@ def test_a_reordered_links_list_is_reported_without_claiming_a_link_changed() ->
     assert _diff(one, other) == (
         "== Other differences ==\n  ? Hull Hull@0,200 #31: differs in a way the sections above do not show"
     )
+
+
+def test_editing_one_of_two_stacked_items_does_not_swap_them() -> None:
+    # Two lamps at one spot, wired differently; the edit makes their settings equal.
+    lamp = '<Item identifier="lamp" ID="{}" rect="{},0,16,16">'
+    before = edit(CLEAN_SUB, lamp.format(2, 100), lamp.format(2, 100).replace(">", ' tint="a">'))
+    before = edit(before, lamp.format(5, 400), lamp.format(5, 100).replace(">", ' tint="b">'))
+    assert _diff(before, edit(before, 'tint="a"', 'tint="b"')) == (
+        "== Attributes changed ==\n  ~ Item lamp@100,0 tint: 'a' -> 'b'"
+    )
+
+
+def test_a_wire_end_swap_is_reported_next_to_another_connection_change() -> None:
+    after = edit(
+        CLEAN_SUB,
+        '<link w="10" />\n      </input>\n      <input name="toggle">\n        <link w="11" />\n      </input>',
+        '<link w="10" i="1" />\n      </input>\n      <input name="toggle" />',
+    )
+    text = _diff(CLEAN_SUB, after)
+    assert "button@200,0.signal_out <-> lamp@100,0.toggle" in text
+    assert "lamp@100,0 #2: wire ends swapped" in text

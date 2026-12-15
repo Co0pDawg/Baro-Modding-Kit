@@ -6,26 +6,23 @@ mod folders the user names); nothing from the game is stored here.
 
 from __future__ import annotations
 
-import collections
 import json
 import os
 from pathlib import Path
+import re
+import sys
 import xml.etree.ElementTree as ET
 
+_SCRIPTS = str(Path(__file__).resolve().parent)
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
+import subfile  # noqa: E402
+
 PrefabMap = dict[str, dict[str, object]]
-
-
-def load(path: Path | str) -> ET.Element:
-    """Parse a decompressed UTF-8 submarine XML file into an `ElementTree` root.
-
-    Args:
-        path: Path to the decompressed XML file.
-
-    Returns:
-        Root `<Submarine>` element.
-    """
-    xml_text = Path(path).read_bytes().decode("utf-8-sig")
-    return ET.fromstring(xml_text)
+# Raise this when `_scan_items_root` stores something different, so old caches are rebuilt.
+CACHE_FORMAT = 1
+_OWN_DIR_RE = re.compile(r"%ModDir(?::([^%]*))?%/*", re.IGNORECASE)
 
 
 def _determine_prefab_identifier(elem: ET.Element) -> str | None:
@@ -137,21 +134,26 @@ def game_version_key(game_path: Path) -> str:
 
 
 def _read_cache(cache_path: Path) -> dict[str, object] | None:
-    """Return the cache's `{"game_dir", "version", "prefabs"}`, or None if unreadable.
+    """Return the cache's `{"format", "game_dir", "version", "prefabs"}`, or None if there is no file.
 
-    A bare prefab map (an older cache) has no game folder or version, so it is
-    used only when no game folder is named.
+    A bare prefab map has no game folder or version, so it is used only when no
+    game folder is named.
+
+    Raises:
+        RuntimeError: If the file is anything else, so a mistyped path never costs
+            the user a file.
     """
+    if not cache_path.exists():
+        return None
     try:
-        with cache_path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
+        data = json.loads(cache_path.read_bytes().decode("utf-8"))
     except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    if isinstance(data.get("prefabs"), dict):
-        return data
-    return {"prefabs": data}
+        data = None
+    if isinstance(data, dict):
+        found = data["prefabs"] if isinstance(data.get("prefabs"), dict) else data
+        if found and all(isinstance(e, dict) and "pins" in e for e in found.values()):
+            return data if found is not data else {"prefabs": data}
+    raise RuntimeError(f"{cache_path} exists and is not a prefab cache; name another file, or delete it")
 
 
 def prefabs(
@@ -164,25 +166,32 @@ def prefabs(
         cache: Optional path to a JSON prefab cache file. It records the game
             folder and version it was built from; it is used when they match the
             game folder, and rebuilt when they differ. With no game folder given
-            at all, an existing cache is used as it is.
+            at all, an existing cache is used as it is, with a note on stderr.
         game_dir: Game folder; defaults to `BAROTRAUMA_DIR`.
 
     Returns:
         Mapping from lowercase item identifier to prefab metadata dictionary.
 
     Raises:
-        RuntimeError: If no cache exists and the game folder is unset or invalid,
+        RuntimeError: If `cache` names a file that is not a prefab cache, if no
+            cache exists and the game folder is unset or invalid,
             if any game XML file fails to parse, or if zero prefabs are discovered.
     """
     cache_path = Path(cache) if cache else None
-    cached = _read_cache(cache_path) if cache_path is not None and cache_path.exists() else None
+    cached = _read_cache(cache_path) if cache_path is not None else None
     no_game = not (str(game_dir).strip() if game_dir else os.environ.get("BAROTRAUMA_DIR", "").strip())
     if cached is not None and no_game:
+        built = cached.get("version") or "an unknown game version"
+        print(
+            f"note: no game folder given, so {cache_path} was not compared with your game (built from: {built})",
+            file=sys.stderr,
+        )
         return dict(cached["prefabs"])  # type: ignore[arg-type]
 
     game_path = game_dir_from(game_dir)
     folder, version = str(game_path.resolve()), game_version_key(game_path)
-    if cached is not None and cached.get("game_dir") == folder and cached.get("version") == version:
+    wanted = {"format": CACHE_FORMAT, "game_dir": folder, "version": version}
+    if cached is not None and all(cached.get(k) == v for k, v in wanted.items()):
         return dict(cached["prefabs"])  # type: ignore[arg-type]
     prefab_map: PrefabMap = {}
     parse_errors: list[str] = []
@@ -213,16 +222,24 @@ def prefabs(
         raise RuntimeError(f"No item prefabs found under {game_path}; check the game folder")
 
     if cache_path is not None:
-        payload = json.dumps({"game_dir": folder, "version": version, "prefabs": prefab_map}).encode("utf-8")
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_name(cache_path.name + ".tmp")
-        tmp.write_bytes(payload)
-        os.replace(tmp, cache_path)
+        subfile.atomic_write_bytes(cache_path, json.dumps({**wanted, "prefabs": prefab_map}).encode("utf-8"))
     return prefab_map
 
 
+def _own_path(raw: str, own_names: set[str]) -> str | None:
+    """Return a filelist path relative to the mod's own folder, or None if it is not in there.
+
+    The game accepts `%ModDir%`, `%ModDir:<package name>%` and `%ModDir:<Workshop id>%`
+    for the package's own folder (`ContentPath.cs:44-54`).
+    """
+    match = _OWN_DIR_RE.match(raw)
+    if match is None or (match[1] is not None and match[1].strip().lower() not in own_names):
+        return None
+    return raw[match.end():]
+
+
 def mod_prefabs(mod_dir: Path | str) -> tuple[tuple[str, ...], PrefabMap]:
-    """Load the item prefabs a mod's `filelist.xml` lists.
+    """Load the item prefabs a mod's `filelist.xml` lists, noting on stderr any file it skips.
 
     Args:
         mod_dir: The mod folder (the one holding `filelist.xml`).
@@ -248,14 +265,17 @@ def mod_prefabs(mod_dir: Path | str) -> tuple[tuple[str, ...], PrefabMap]:
     if not name:
         raise RuntimeError(f"{filelist} has no package name")
     names = tuple(dict.fromkeys([name] + altnames))
+    own_names = {n.lower() for n in names} | {(package.get("steamworkshopid") or "").strip()} - {""}
     prefab_map: PrefabMap = {}
     for entry in package:
         if entry.tag.lower() != "item":
             continue
         raw = (entry.get("file") or "").strip().replace("\\", "/")
-        if not raw.lower().startswith("%moddir%"):
+        rel = _own_path(raw, own_names)
+        if rel is None:
+            if not raw.lower().startswith("content/"):  # the game's own files are already known
+                print(f"note: {name}: items in {raw} were not read (outside the mod's folder)", file=sys.stderr)
             continue
-        rel = raw[len("%moddir%"):].lstrip("/")
         path = folder / rel
         try:
             root = ET.parse(path).getroot()
@@ -263,58 +283,3 @@ def mod_prefabs(mod_dir: Path | str) -> tuple[tuple[str, ...], PrefabMap]:
             raise RuntimeError(f"Failed to read {path}: {err}") from err
         _scan_items_root(root, rel, prefab_map)
     return names, prefab_map
-
-
-class Sub:
-    """Lightweight read-only netlist view of a decompressed Barotrauma XML submarine."""
-
-    def __init__(self, path: Path | str) -> None:
-        self.root = load(path)
-        self.byid: dict[str | None, ET.Element] = {}
-        self.dups: list[str | None] = []
-        for elem in self.root:
-            eid = elem.get("ID")
-            if eid in self.byid:
-                self.dups.append(eid)
-            self.byid[eid] = elem
-        self.items = [elem for elem in self.root if elem.tag == "Item"]
-        self.wires = {
-            elem.get("ID"): elem for elem in self.items if elem.find("Wire") is not None
-        }
-        self.wend: dict[str | None, list[tuple[ET.Element, str | None, str]]] = (
-            collections.defaultdict(list)
-        )
-        for elem in self.items:
-            cp = elem.find("ConnectionPanel")
-            if cp is None:
-                continue
-            for pin in cp:
-                if pin.tag in ("input", "output"):
-                    for lnk in pin.findall("link"):
-                        self.wend[lnk.get("w")].append((elem, pin.get("name"), pin.tag))
-
-    def name(self, elem: ET.Element) -> str:
-        """Return `#ID identifier` display label for an element."""
-        return f"#{elem.get('ID')} {elem.get('identifier')}"
-
-    def peers(
-        self,
-        elem: ET.Element,
-        pin: str | None,
-    ) -> list[tuple[ET.Element | None, str | None, str | None, str | None]]:
-        """Return wired peer endpoints for `pin` on `elem`."""
-        out: list[tuple[ET.Element | None, str | None, str | None, str | None]] = []
-        cp = elem.find("ConnectionPanel")
-        if cp is None:
-            return out
-        for p in cp:
-            if p.get("name") == pin and p.tag in ("input", "output"):
-                for lnk in p.findall("link"):
-                    wid = lnk.get("w")
-                    for other, opin, okind in self.wend[wid]:
-                        if other is elem and opin == pin:
-                            continue
-                        out.append((other, opin, okind, wid))
-                    if len(self.wend[wid]) < 2:
-                        out.append((None, "DANGLING", None, wid))
-        return out

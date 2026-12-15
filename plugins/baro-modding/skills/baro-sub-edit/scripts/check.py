@@ -28,13 +28,11 @@ CIRCUITBOX_WIRE_STACK = 32
 # `legacyitem_<name without spaces>` in Barotrauma (`ItemPrefab.DetermineIdentifier`
 # and `ItemPrefab.GenerateLegacyIdentifier`, `ItemPrefab.cs:1172-1190`).
 LEGACY_ITEM_PREFIX = "legacyitem_"
-# Wired items whose prefab identifier is intentionally allowed to be absent from the
-# loaded prefab map. Empty today because legacy items resolve via `ItemPrefab.cs:1172-1190`.
-ALLOWED_UNKNOWN_WIRED_IDENTIFIERS: frozenset[str] = frozenset()
-# Items from mods (absent from the game's own prefabs) map, by lowercase
+# Items from mods map, by lowercase
 # identifier, to `(package names, {pin_name: [kind, maxwires]})`, the names being
 # the package `name` then its `altnames`; `load_mod_items` builds it from the mod
-# folders the user names. Such an item passes only when its sub's
+# folders the user names. A mod's version of a game item replaces the game's pins.
+# An item the game lacks passes only when its sub's
 # `requiredcontentpackages` names that package by any of those names; the game
 # splits that attribute on ',' and trims each name (`SubmarineInfo.cs:592`,
 # `XMLExtensions.cs:316-333`) and matches a name or altname case-insensitively
@@ -50,8 +48,8 @@ def load_prefabs(
     """Load Barotrauma item prefab metadata from a cache or the game install.
 
     Args:
-        prefabs_path: Optional JSON cache; read when it exists, else written
-            after scanning the game.
+        prefabs_path: Optional JSON cache, reused while the game folder and
+            version match and rebuilt otherwise (see `subnet.prefabs`).
         game_dir: Game folder; defaults to `BAROTRAUMA_DIR`.
 
     Returns:
@@ -153,9 +151,7 @@ def _resolve_prefab_pins(
         if not isinstance(parent, str) or not parent:
             break
         cur = parent.lower()
-    entry = prefabs.get(key, {})
-    pins = entry.get("pins")
-    return pins if isinstance(pins, dict) else {}
+    return {}
 
 
 def _resolve_prefab_tags(
@@ -617,6 +613,12 @@ def _check_tree(
     contained_counts: collections.Counter[str] = collections.Counter()
     for elem in root:
         elem_label = f"#{elem.get('ID')} {elem.get('identifier') or elem.tag}"
+        if elem.tag == "LinkedSubmarine":
+            elem_label = f"LinkedSubmarine {elem.get('name')!r}"
+            # The docking port in this sub that holds it (`LinkedSubmarine.cs:307-325`).
+            port = elem.get("linkedto") or "0"
+            if port != "0" and port not in ids:
+                failures.append(f"bad linkedto ref {port} on {elem_label}")
         for ref in (elem.get("linked") or "").split(","):
             if ref and ref not in ids:
                 failures.append(f"bad linked ref {ref} on {elem_label}")
@@ -695,9 +697,10 @@ def _check_tree(
             idf = item.get("identifier") or ""
             pins = _resolve_prefab_pins(idf, prefab_map)
             cp = item.find("ConnectionPanel")
-            if pins is None and idf.lower() in mod_items:
+            if idf.lower() in mod_items:
+                in_game = pins is not None
                 names, pins = mod_items[idf.lower()]
-                if any(n.lower() in sub_packages for n in names):
+                if in_game or any(n.lower() in sub_packages for n in names):
                     mod_item_count += 1
                 else:
                     alt = f" (or {', '.join(repr(n) for n in names[1:])})" if names[1:] else ""
@@ -709,7 +712,7 @@ def _check_tree(
                 is_wired = cp is not None and any(
                     pin.tag in ("input", "output") and pin.findall("link") for pin in cp
                 )
-                if is_wired and idf.lower() not in ALLOWED_UNKNOWN_WIRED_IDENTIFIERS:
+                if is_wired:
                     failures.append(
                         f"unknown prefab for wired item #{item.get('ID')} {idf}"
                     )

@@ -7,8 +7,9 @@ by `MapEntity.LoadAll` at `MapEntity.cs:800`), and saves the new IDs
 `WayPoint.cs:1231`). Matching runs in this order:
 
 1. Every non-wire entity by kind + identifier + position (`rect`, WayPoint `x,y`,
-   LinkedSubmarine `pos`); ties go to the same settings first, then ID order, then
-   file order.
+   LinkedSubmarine `pos`); ties go to ID order, then file order. The game keeps ID
+   order when it renumbers, but when some of the tied entities were added or removed,
+   those with the same settings pair first.
 2. Every wire by its identifier and the matched pins at its ends, then the rest by
    identifier + `rect`.
 3. Leftovers with the same kind, ID and identifier are the same entity, moved. A
@@ -25,7 +26,7 @@ sections do not cover still prints a line under "Other differences".
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import re
@@ -208,8 +209,12 @@ class _Matcher:
         self._pair_of_b: dict[str, int] = {}
         self._pair_of_a: dict[str, int] = {}
 
-        self._match(lambda e: None if e.is_wire else (e.tag, e.identifier.lower(), e.position, _settings(e)))
-        self._match(lambda e: None if e.is_wire else (e.tag, e.identifier.lower(), e.position))
+        def spot(e: _Entity) -> object:
+            return None if e.is_wire else (e.tag, e.identifier.lower(), e.position)
+
+        count_b, count_a = Counter(map(spot, before)), Counter(map(spot, after))
+        self._match(lambda e: None if count_b[spot(e)] == count_a[spot(e)] else (spot(e), _settings(e)))
+        self._match(spot)
         ends_b, ends_a = _wire_ends(before), _wire_ends(after)
         self._match(lambda e: self._wire_key(e, ends_b, self._pair_of_b), lambda e: self._wire_key(e, ends_a, self._pair_of_a))
         self._match(lambda e: (e.tag, e.identifier.lower(), e.position) if e.is_wire else None)
@@ -378,24 +383,40 @@ def _skeleton(elem: ET.Element, top: bool) -> object:
     return (elem.tag, (elem.text or "").strip(), kids)
 
 
-def _link_label(link: ET.Element, tokens: dict[str, str], with_end: bool) -> str:
-    """Return a `<link>` as its wire label, plus the wire end index `i` if asked."""
-    label = _translate(link.get("w") or "", tokens)
-    return label if not with_end or link.get("i") is None else f"{label} end {link.get('i')}"
+def _link_label(link: ET.Element, tokens: dict[str, str]) -> str:
+    """Return a `<link>` as its wire label."""
+    return _translate(link.get("w") or "", tokens)
 
 
-def _pin_links(
-    elem: ET.Element, tokens: dict[str, str], with_end: bool = False
-) -> list[tuple[str, str, tuple[str, ...]]]:
+def _pin_links(elem: ET.Element, tokens: dict[str, str]) -> list[tuple[str, str, tuple[str, ...]]]:
     """Return each pin's wires as labels: `[(kind, pin, sorted wire labels)]`."""
     panel = elem.find("ConnectionPanel")
     if panel is None:
         return []
     return [
-        (pin.tag, pin.get("name") or "", tuple(sorted(_link_label(l, tokens, with_end) for l in pin.findall("link"))))
+        (pin.tag, pin.get("name") or "", tuple(sorted(_link_label(l, tokens) for l in pin.findall("link"))))
         for pin in panel
         if pin.tag in ("input", "output")
     ]
+
+
+def _ends_swapped(before: ET.Element, after: ET.Element, tok_b: dict[str, str], tok_a: dict[str, str]) -> bool:
+    """Return True if a wire both versions have on the same pin joins it by its other end."""
+
+    def ends(elem: ET.Element, tokens: dict[str, str]) -> dict[tuple[str, str, str], str | None]:
+        return {
+            (pin.tag, pin.get("name") or "", _link_label(link, tokens)): link.get("i")
+            for pin in elem.findall("ConnectionPanel/*")
+            for link in pin.findall("link")
+        }
+
+    ends_b, ends_a = ends(before, tok_b), ends(after, tok_a)
+    return any(ends_b[key] != ends_a[key] for key in ends_b.keys() & ends_a.keys())
+
+
+def _where(ent: _Entity, label: str) -> str:
+    """Return `Tag label #ID`; a linked sub has no ID, and its label already names the tag."""
+    return label if ent.eid is None else f"{ent.tag} {label} #{ent.eid}"
 
 
 def _canonical(elem: ET.Element, tokens: dict[str, str], top: bool = True) -> object:
@@ -488,6 +509,7 @@ def _compare(before_root: ET.Element, after_root: ET.Element, with_root_attrs: b
                 root_changes.append(AttrChange(subject=before_root.tag, attr=k, old=old, new=new))
 
     moved_lines: list[str] = []
+    moved_subjects: set[str] = set()
     attr_changes: list[AttrChange] = []
     redrawn: list[str] = []
     linked_subs: list[tuple[str, ChangeGraph]] = []
@@ -502,8 +524,8 @@ def _compare(before_root: ET.Element, after_root: ET.Element, with_root_attrs: b
             renumbered += 1
         skip: set[str] = {"linked"}
         if n in matcher.moved and b.position != a.position:
-            where = f"{a.tag} {label} #{a.eid}" if a.eid is not None else label
-            moved_lines.append(f"{where}: position {b.position!r} -> {a.position!r}")
+            moved_subjects.add(f"{a.tag} {label}")
+            moved_lines.append(f"{_where(a, label)}: position {b.position!r} -> {a.position!r}")
             skip |= {"rect", "x", "y", "pos"}
         if a.is_wire:
             wb, wa = b.elem.find("Wire"), a.elem.find("Wire")
@@ -530,17 +552,16 @@ def _compare(before_root: ET.Element, after_root: ET.Element, with_root_attrs: b
 
     # Catch-all: whatever the sections above cannot show still prints a line.
     other: list[str] = []
-    shown = {c.subject for c in attr_changes} | {f"{line.split(' #', 1)[0]}" for line in moved_lines}
+    shown = {c.subject for c in attr_changes} | moved_subjects
     linked_labels = {end for pair in links_b ^ links_a for end in pair}
     for label, b, a in pending_other:
         before_other = len(other)
         if _skeleton(b.elem, True) != _skeleton(a.elem, True):
-            other.append(f"{a.tag} {label} #{a.eid}: child elements added, removed or reordered")
-        if label not in in_connections:
-            if _pin_links(b.elem, tok_b) != _pin_links(a.elem, tok_a):
-                other.append(f"{a.tag} {label} #{a.eid}: wire links changed")
-            elif _pin_links(b.elem, tok_b, True) != _pin_links(a.elem, tok_a, True):
-                other.append(f"{a.tag} {label} #{a.eid}: wire ends swapped (link end index changed)")
+            other.append(f"{_where(a, label)}: child elements added, removed or reordered")
+        if label not in in_connections and _pin_links(b.elem, tok_b) != _pin_links(a.elem, tok_a):
+            other.append(f"{_where(a, label)}: wire links changed")
+        if _ends_swapped(b.elem, a.elem, tok_b, tok_a):
+            other.append(f"{_where(a, label)}: wire ends swapped (link end index changed)")
         if (
             len(other) == before_other
             and f"{a.tag} {label}" not in shown
@@ -549,7 +570,7 @@ def _compare(before_root: ET.Element, after_root: ET.Element, with_root_attrs: b
             and label not in linked_labels
             and _canonical(b.elem, tok_b) != _canonical(a.elem, tok_a)
         ):
-            other.append(f"{a.tag} {label} #{a.eid}: differs in a way the sections above do not show")
+            other.append(f"{_where(a, label)}: differs in a way the sections above do not show")
 
     boxes_b = set(_box_summaries(before_root))
     added_boxes = tuple(b for b in _box_summaries(after_root) if b not in boxes_b)

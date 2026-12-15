@@ -42,7 +42,7 @@ A `.sub` is gzip-compressed XML, so every change can be a small script with a be
 
 **Structure.** The root `<Submarine>` holds top-level `Item`, `Structure`, `Hull`, `Gap`, `WayPoint` and `LinkedSubmarine` elements, each with a unique `ID`.
 
-- IDs are 16-bit. 65532 and up are reserved, and entities the game spawns take IDs counting down from 65531, so keep yours well below about 65,000.
+- IDs are 16-bit. The game reserves the last few, and each submarine it loads takes one counting down from 65532, so keep yours well below about 65,000.
 - The game renumbers IDs on every load and save: it closes gaps and keeps their order, and a duplicate ID stops the load. That is why scripts must find things by content, and why the integrity check matters.
 - Entities point at each other by ID in `linked`, an `ItemContainer`'s `contained` (slots split by `,`, stacked items by `;`), connection `<link w="wire id">` elements, and waypoint `linkedtoN`, `ladders` and `gap`.
 - A contained item is an ordinary top-level `Item`: only its container's `contained` list says where it is.
@@ -66,7 +66,7 @@ The game loads a sub that breaks these rules without a visible error (at most a 
 
 | Rule | What goes wrong |
 | --- | --- |
-| A pin holds at most 5 wires by default, some fewer (a reactor's `power_out` takes 1) and some more (a door's power pin takes 6, of which players can wire 5). Read `maxwires` from the item's prefab. | Extra wires are dropped on load, silently. |
+| A pin holds at most 5 wires by default, some fewer (a reactor's `power_out` takes 1) and some more (the `power` pin of a docking port or docking hatch takes 6, of which players can wire 5). Read `maxwires` from the item's prefab. | Extra wires are dropped on load, silently. |
 | Power flows only from an output to an input, unless a junction box or docking port sits between. | A wire joining two inputs, or two outputs, carries nothing. |
 | Inside a circuit box's XML, every component element must come before every wire element. | Wires listed before their components are dropped on load. |
 | A circuit box's `backingitemid` is a `slot,stack` pair in the box's own component or wire container, not an entity ID. | Treating it as an ID corrupts the box. |
@@ -124,14 +124,14 @@ This skill's `scripts/sub.py` does the checks marked with a command. The agent h
 
 | Check | What it proves |
 | --- | --- |
-| Integrity (`sub.py check`) | IDs are unique, and every `linked`, `contained`, wire link and waypoint reference points at an entity that exists. |
+| Integrity (`sub.py check`) | IDs are unique, and every `linked`, `contained`, wire link, waypoint and docked-sub reference points at an entity that exists. |
 | Circuit box order (`sub.py check`) | In every circuit box, components come before wires, and every internal wire's ends exist. |
 | Pin limits (`sub.py check`) | No pin has more wires than its prefab's `maxwires`. |
 | Change graph (`sub.py diff`) | A list of every connection added or removed, compared with the change you asked for. Anything extra is a bug. |
-| Wire paths (`sub.py channels`) | No wire has a long diagonal run, and a reroute changed only the `nodes` of the wires you meant. |
+| Wire paths (`sub.py channels`, then `diff`) | No wire has a long diagonal run, and a reroute shows up only as redrawn wires, on the wires you meant. |
 | Circuit simulation (build it) | The new logic, run frame by frame over each scenario (press, hold, timeout, reset) in many shuffled update orders (40 is a reasonable start), gives the same result every time. |
 | Waypoint routes (build it) | Bots' shortest paths between key points (bridge, airlock, reactor) use the route you meant, with no one-way links. |
-| Round trip (`sub.py unpack`, then `pack`) | The file decompresses, parses and recompresses, and the last saved copy matches what was installed. |
+| Round trip (`sub.py unpack`, then `pack`) | The file decompresses, parses and recompresses. `sub.py diff` against the installed copy then shows whether it matches. |
 
 The mutation test proves a check works: break the change on purpose and confirm the check fails. A check that never fails proves nothing.
 

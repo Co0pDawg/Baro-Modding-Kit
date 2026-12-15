@@ -37,17 +37,23 @@ Then ask for what you want in plain words: "audit this mod against the current g
 
 - Barotrauma installed. The tools read item data from your own copy; none of it is included here.
 - Python 3.10 or later for the mod and submarine tools. Nothing else to install.
-- For Lua mods: [LuaCs](https://github.com/evilfactory/LuaCsForBarotrauma), and PowerShell 7 on Windows for the test runner.
+- For Lua mods: [LuaCs](https://github.com/evilfactory/LuaCsForBarotrauma), plus Lua 5.2 and [luacheck](https://github.com/lunarmodules/luacheck) to test outside the game. The runner for the game's own Lua interpreter needs Windows and PowerShell 7.
 
-Setting `BAROTRAUMA_DIR` to your game folder saves passing it each time:
+Setting `BAROTRAUMA_DIR` to your game folder saves passing it each time. On Windows:
 
 ```
 setx BAROTRAUMA_DIR "C:\Program Files (x86)\Steam\steamapps\common\Barotrauma"
 ```
 
+On Linux, in your shell profile:
+
+```
+export BAROTRAUMA_DIR="$HOME/.local/share/Steam/steamapps/common/Barotrauma"
+```
+
 ## How far to trust it
 
-- The rules were checked against the source of Barotrauma **1.15.38.1** in December 2026. Those that came from play or tests instead are marked. Updates will make some of them wrong, so the skills tell the agent to look things up again.
+- The item, bot AI and Lua rules were checked against the source of Barotrauma **1.15.38.1** in December 2026. Those that came from play or tests instead are marked. The submarine guide comes mostly from building subs, and only parts of it were checked that way. Updates will make some of them wrong, so the skills tell the agent to look things up again.
 - The tools were run on real mods and submarines, but they can't replace playing. Test in game, and back up your saves and subs first.
 - The audit reports leads, not verdicts.
 

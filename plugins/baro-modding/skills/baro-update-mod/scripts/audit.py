@@ -100,9 +100,23 @@ def find_ci(base, rel):
     return (cur, exact) if os.path.exists(cur) else (None, False)
 
 
-def strip_moddir(value):
+def strip_moddir(value, own_names=()):
+    """The path inside the package's own folder, or None when value points elsewhere.
+
+    The game accepts %ModDir%, %ModDir:<package name>% and %ModDir:<Workshop id>% for
+    the package's own folder (ContentPath.cs:44-54).
+    """
     v = value.strip().replace("\\", "/")
-    return v[len("%moddir%"):].lstrip("/") if v.lower().startswith("%moddir%") else None
+    for name in ("%moddir%", *(f"%moddir:{n}%" for n in own_names)):
+        if v.lower().startswith(name):
+            return v[len(name):].lstrip("/")
+    return None
+
+
+def own_package_names(root):
+    """Every lowercase name and the Workshop id a package can call itself by."""
+    names = [get(root, "name") or "", *(get(root, "altnames") or "").split(","), get(root, "steamworkshopid") or ""]
+    return tuple(n.strip().lower() for n in names if n.strip())
 
 
 class Def:
@@ -138,11 +152,13 @@ def defs_of_root(root):
 def package_entries(filelist, moddir, game_dir, display_base):
     """Return [(content type, absolute path or None, display path)] for one content package."""
     out = []
-    for e in ET.parse(filelist).getroot():
+    root = ET.parse(filelist).getroot()
+    own_names = own_package_names(root)
+    for e in root:
         f = get(e, "file")
         if not f:
             continue
-        rel = strip_moddir(f)
+        rel = strip_moddir(f, own_names)
         base = moddir if rel is not None else game_dir
         rel = rel if rel is not None else f.strip().replace("\\", "/")
         path, _ = find_ci(base, rel)
@@ -438,11 +454,11 @@ def audit(game_dir, mod_dir, mods_dirs=()):
             root = idx.add_file("item" if kind == "item" else "affliction", path, display, "mod")
         elif kind == "particles":
             root = idx.add_particles(path, display)
-        elif kind == "text":
-            continue
-        elif path is None:
+        elif path is None:  # the game refuses to load a package with any listed file missing
             idx.errors.append(f"{display}: listed in mod filelist but not found")
             root = None
+        elif kind == "text":
+            continue  # it only has to exist
         elif not path.lower().endswith(".xml"):
             continue  # a .sub, image or other non-XML file: it only has to exist
         else:
@@ -555,6 +571,7 @@ def audit(game_dir, mod_dir, mods_dirs=()):
 
     # d: paths
     packages = installed_packages(game_dir, mods_dirs)
+    own_names = own_package_names(mod_package)
     broken, case = [], []
     for display, path, root in mod_roots:
         owners = {id(el): ident for ident, el, _ in defs_of_root(root)}
@@ -569,7 +586,7 @@ def audit(game_dir, mod_dir, mods_dirs=()):
                     yield from walk(child, owner)
 
         for owner, tag, attr, value in walk(root, "-"):
-            status, detail = resolve_asset(value, path, mod_dir, game_dir, dlc_dirs, packages)
+            status, detail = resolve_asset(value, path, mod_dir, game_dir, dlc_dirs, packages, own_names)
             if status == "missing":
                 broken.append((display, owner, f"{tag}@{attr}", value, detail))
             elif status == "case":
@@ -652,11 +669,11 @@ def installed_packages(game_dir, mods_dirs=()):
     return found
 
 
-def resolve_asset(value, xml_path, mod_dir, game_dir, dlc_dirs, packages=None):
+def resolve_asset(value, xml_path, mod_dir, game_dir, dlc_dirs, packages=None, own_names=()):
     """Return ('ok'|'case'|'missing', detail) for one texture/file attribute value."""
     v = value.strip().replace("\\", "/")
-    rel = strip_moddir(v)
-    if v.lower().startswith("%moddir:"):
+    rel = strip_moddir(v, own_names)
+    if rel is None and v.lower().startswith("%moddir:"):
         end = v.find("%", len("%moddir:"))
         name = v[len("%moddir:"):end]
         pkg_dir = (packages or {}).get(name.strip().lower())

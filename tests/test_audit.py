@@ -70,6 +70,7 @@ FILES = {
   <Particles file="%ModDir%/Particles/Loaded.xml" />
   <Text file="%ModDir%/Texts/English.xml" />
 </contentpackage>""",
+    "mod/Texts/English.xml": "only has to exist",
     "mod/Particles/Loaded.xml": """<prefabs><modspark /></prefabs>""",
     "mod/Particles/Unloaded.xml": """<prefabs><myunloaded /></prefabs>""",
     "mod/Afflictions.xml": """<Afflictions>
@@ -434,6 +435,38 @@ class RealModSmoke(unittest.TestCase):
         r = audit.audit(os.environ["BAROTRAUMA_DIR"], os.environ["AUDIT_MOD_DIR"])
         self.assertEqual(r["errors"], [])
         audit.render(r)
+
+
+class OwnFolderPaths(unittest.TestCase):
+    """What the game accepts for a package's own folder, and files it refuses to do without."""
+
+    def audit(self, filelist, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            game, mod = os.path.join(tmp, "game"), os.path.join(tmp, "mod")
+            files = {os.path.join(mod, *k.split("/")): v for k, v in files.items()}
+            files[os.path.join(mod, "filelist.xml")] = filelist
+            files[os.path.join(game, "Content", "ContentPackages", "Vanilla.xml")] = '<contentpackage name="Vanilla" />'
+            for path, text in files.items():
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+            with mock.patch.object(audit, "default_workshop_dirs", lambda: []):
+                return audit.audit(game, mod)
+
+    def test_own_name_altname_and_workshop_id(self):
+        for own in ("my mod", "Old Name", "123"):
+            with self.subTest(own):
+                r = self.audit(
+                    '<contentpackage name="My Mod" altnames="Old Name" steamworkshopid="123">'
+                    f'<Item file="%ModDir:{own}%/i.xml" /></contentpackage>',
+                    {"i.xml": f'<Items><Item identifier="a"><Sprite texture="%ModDir:{own}%/a.png" /></Item></Items>',
+                     "a.png": ""},
+                )
+                self.assertEqual((r["errors"], r["mod_items"], r["d_broken"]), ([], 1, []))
+
+    def test_missing_text_file_is_a_load_error(self):
+        r = self.audit('<contentpackage name="M"><Text file="%ModDir%/English.xml" /></contentpackage>', {})
+        self.assertEqual(r["errors"], ["English.xml: listed in mod filelist but not found"])
 
 
 if __name__ == "__main__":

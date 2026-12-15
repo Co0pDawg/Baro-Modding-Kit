@@ -1,7 +1,7 @@
 -- Offline test skeleton for a LuaCs mod. Copy it to <your repo>/tests/run_tests.lua, point MOD_FILE at your
 -- mod's Lua, and replace the example tests. Run it on reference Lua and on MoonSharp (what the game uses):
 --   lua tests/run_tests.lua
---   pwsh -NoProfile -File <kit>/skills/baro-lua/scripts/run_moonsharp.ps1 -Script tests/run_tests.lua
+--   pwsh -NoProfile -File <this skill>/scripts/run_moonsharp.ps1 -Script tests/run_tests.lua
 -- It prints one FAIL line per failed check, a summary, and exits 1 when anything failed.
 --
 -- The stubs below stand in for the engine: they copy how values reach Lua in game (a C# List is a fresh table

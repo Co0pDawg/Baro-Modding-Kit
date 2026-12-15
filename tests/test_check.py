@@ -334,3 +334,86 @@ def test_a_dlc_only_update_changes_the_version_key(tmp_path: Path) -> None:
         filelist.write_text(f'<ContentPackage name="Some DLC" modversion="{dlc}" gameversion="9.9" />', encoding="utf-8")
         keys.add(subnet.game_version_key(tmp_path))
     assert len(keys) == 2
+
+
+def _small_game(root: Path) -> Path:
+    _vanilla(root, "1.0.0.0")
+    (root / "Content" / "Items").mkdir(parents=True)
+    (root / "Content" / "Items" / "a.xml").write_text(
+        '<Items><Item identifier="lamp"><Sprite texture="l.png" /></Item></Items>', encoding="utf-8"
+    )
+    return root
+
+
+@pytest.mark.parametrize("content", [b"my notes", b'["a list"]', b'{"a": 1}', b"{}", b"<Submarine />", b"\x1f\x8b\xff"])
+def test_prefab_cache_never_replaces_another_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: bytes
+) -> None:
+    monkeypatch.delenv("BAROTRAUMA_DIR", raising=False)
+    game = _small_game(tmp_path / "game")
+    notes = tmp_path / "notes.json"
+    notes.write_bytes(content)
+    for game_dir in (game, None):
+        with pytest.raises(RuntimeError, match="not a prefab cache"):
+            check.load_prefabs(notes, game_dir)
+    assert notes.read_bytes() == content
+
+
+def test_prefab_cache_from_another_kit_version_is_rebuilt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    game = _small_game(tmp_path / "game")
+    cache = tmp_path / "prefabs.json"
+    check.load_prefabs(cache, game)
+    monkeypatch.setattr(subnet, "CACHE_FORMAT", subnet.CACHE_FORMAT + 1)
+    (game / "Content" / "Items" / "a.xml").write_text(
+        '<Items><Item identifier="lamp2"><Sprite texture="l.png" /></Item></Items>', encoding="utf-8"
+    )
+    assert set(check.load_prefabs(cache, game)) == {"lamp2"}
+
+
+def test_an_unchecked_cache_says_so(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("BAROTRAUMA_DIR", raising=False)
+    cache = tmp_path / "prefabs.json"
+    check.load_prefabs(cache, _small_game(tmp_path / "game"))
+    assert capsys.readouterr().err == ""
+    check.load_prefabs(cache)
+    err = capsys.readouterr().err
+    assert "not compared with your game" in err and "Vanilla=1.0.0.0" in err
+
+
+def _mod(folder: Path, file: str, items: str) -> Path:
+    folder.mkdir()
+    (folder / "filelist.xml").write_text(
+        f'<contentpackage name="My Mod" altnames="Old Name" steamworkshopid="123"><Item file="{file}" /></contentpackage>',
+        encoding="utf-8",
+    )
+    (folder / "i.xml").write_text(f"<Items>{items}</Items>", encoding="utf-8")
+    return folder
+
+
+@pytest.mark.parametrize("own", ["%ModDir%", "%moddir:my mod%", "%ModDir:Old Name%", "%ModDir:123%"])
+def test_a_mod_can_name_its_own_folder(tmp_path: Path, capsys: pytest.CaptureFixture[str], own: str) -> None:
+    mod = _mod(tmp_path / "mod", f"{own}/i.xml", '<Item identifier="glow"><Sprite texture="g.png" /></Item>')
+    assert set(subnet.mod_prefabs(mod)[1]) == {"glow"}
+    assert capsys.readouterr().err == ""
+
+
+def test_item_files_outside_the_mod_are_named(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert subnet.mod_prefabs(_mod(tmp_path / "mod", "%ModDir:Other%/i.xml", ""))[1] == {}
+    assert "note: My Mod: items in %ModDir:Other%/i.xml were not read" in capsys.readouterr().err
+    assert subnet.mod_prefabs(_mod(tmp_path / "mod2", "Content/Items/i.xml", ""))[1] == {}
+    assert capsys.readouterr().err == ""
+
+
+def test_a_mod_override_replaces_the_game_items_pins() -> None:
+    pins = {name: [kind, 0] for name, (kind, _) in PREFABS["lamp"]["pins"].items()}
+    found = failures_of(CLEAN_SUB, mod_items={"lamp": (("Lamp Mod",), pins)})
+    assert found and all("> maxwires 0" in line for line in found)
+
+
+def test_a_linked_sub_held_by_a_missing_port_fails() -> None:
+    shuttle = '  <LinkedSubmarine name="Shuttle" linkedto="{}" />\n</Submarine>'
+    assert failures_of(edit(CLEAN_SUB, "</Submarine>", shuttle.format(2))) == []
+    assert failures_of(edit(CLEAN_SUB, "</Submarine>", shuttle.format(0))) == []
+    assert failures_of(edit(CLEAN_SUB, "</Submarine>", shuttle.format(999))) == ["bad linkedto ref 999 on LinkedSubmarine 'Shuttle'"]

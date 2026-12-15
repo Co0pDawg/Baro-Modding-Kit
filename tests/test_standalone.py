@@ -9,8 +9,12 @@ import shutil
 import subprocess
 import sys
 
+import pytest
+
 from conftest import SKILLS
 from subfixtures import CLEAN_SUB, PREFABS
+
+LUA = shutil.which("lua") or shutil.which("lua5.2")
 
 
 def _copy(skill: str, tmp_path: Path) -> Path:
@@ -58,3 +62,12 @@ def test_skill_scripts_import_nothing_from_other_skills() -> None:
         text = path.read_text(encoding="utf-8")
         for other in names - own:
             assert f"import {other}" not in text and f"from {other} " not in text, (path, other)
+
+
+@pytest.mark.skipif(LUA is None, reason="no lua on PATH")
+def test_lua_templates_run_alone(tmp_path: Path) -> None:
+    skill = _copy("baro-lua", tmp_path)
+    result = subprocess.run(
+        [str(LUA), str(skill / "templates" / "run_tests.lua")], cwd=tmp_path, capture_output=True, text=True, timeout=120, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
