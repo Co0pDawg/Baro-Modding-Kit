@@ -38,6 +38,14 @@ class CollectionError(Exception):
     """A Steam or collection lookup problem that stops the command."""
 
 
+def run_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+    """Run the uploader; an exe that will not launch raises CollectionError."""
+    try:
+        return publish.run_uploader(exe, args)
+    except OSError as err:
+        raise CollectionError(f"cannot run the uploader {exe}: {err}") from err
+
+
 def normalize_description(text: str) -> str:
     """Return text as compared with Steam's copy.
 
@@ -116,7 +124,7 @@ def query_collection_and_mods(
     for wid in requested:
         args += ["--item", wid]
     args += ["--timeout-minutes", timeout_arg]
-    result = publish.run_uploader(exe, args)
+    result = run_uploader(exe, args)
     if not result.get("ok"):
         raise CollectionError(f"check failed: {result.get('error') or result}")
     raw_items = result.get("items")
@@ -387,7 +395,7 @@ def cmd_sync(
     if want_desc and desc_path is not None:
         args += ["--description-file", str(desc_path.resolve())]
     args += ["--timeout-minutes", timeout_arg]
-    result = publish.run_uploader(exe, args)
+    result = run_uploader(exe, args)
     added = result.get("added") or []
     already_in = result.get("alreadyIn") or []
     if not result.get("ok"):
@@ -525,9 +533,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except CollectionError as err:
         print(f"error: {err}", file=sys.stderr)
-        return 1
-    except OSError as err:
-        print(f"error: cannot run the uploader {args.uploader}: {err}", file=sys.stderr)
         return 1
 
 

@@ -887,21 +887,28 @@ def test_collection_read_errors_exit_1_with_the_reason(
     assert f"error: {expected}" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("failing_verb", ["check", "collection"])
 def test_an_uploader_that_will_not_launch_is_a_clean_error(
-    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    failing_verb: str,
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     desk.set_collection(COLLECTION_ID)
+    desk.mod("ModB", "Mod B", "1.0.0", "102")
     monkeypatch.setattr(publish, "game_running", lambda: False)
 
     def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
-        raise PermissionError(13, "Access is denied")
+        if args[0] == failing_verb:
+            raise PermissionError(13, "Access is denied")
+        return _check_payload(children=[], items=[_mod_item(102, "Mod B")])
 
     monkeypatch.setattr(publish, "run_uploader", fake_uploader)
 
-    code = collection.main(["status", "--config", str(desk.config_path)])
+    code = collection.main(["sync", "--yes", "--config", str(desk.config_path)])
 
     assert code == 1
-    assert "error: cannot run the uploader" in capsys.readouterr().err
+    assert "error: cannot run the uploader " in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
