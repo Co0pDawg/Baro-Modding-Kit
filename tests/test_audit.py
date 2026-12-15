@@ -13,6 +13,8 @@ from unittest import mock
 
 import audit
 
+REAL_WORKSHOP_DIRS = audit.default_workshop_dirs
+
 FILES = {
     "game/Content/ContentPackages/Vanilla.xml": """<contentpackage name="Vanilla" gameversion="9.9.9.9">
   <Item file="Content/Items/v.xml" />
@@ -171,10 +173,14 @@ class AuditFixture(unittest.TestCase):
                 fh.write(text)
         cls.game = os.path.join(cls.tmp.name, "game")
         cls.mod = os.path.join(cls.tmp.name, "mod")
+        # Keep the real Workshop folder out of the fixture's audits.
+        cls.no_workshop = mock.patch.object(audit, "default_workshop_dirs", lambda: [])
+        cls.no_workshop.start()
         cls.r = audit.audit(cls.game, cls.mod)
 
     @classmethod
     def tearDownClass(cls):
+        cls.no_workshop.stop()
         cls.tmp.cleanup()
 
     def test_loads_mod_and_game(self):
@@ -318,6 +324,106 @@ class AuditFixture(unittest.TestCase):
             with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
                 audit.main(args)
             self.assertIn(needle, err.getvalue())
+
+
+PACKAGE_FILES = {
+    "game/Content/ContentPackages/Vanilla.xml": '<contentpackage name="Vanilla" gameversion="9.9.9.9" />',
+    "game/LocalMods/Local/filelist.xml": '<contentpackage name="Local Pkg" />',
+    "game/LocalMods/Local/l.png": "",
+    "workshop/3000000001/filelist.xml": '<contentpackage name="Workshop Pkg" />',
+    "workshop/3000000001/w.png": "",
+    "more/Extra/filelist.xml": '<contentpackage name="Extra Pkg" altnames="Extra Classic" />',
+    "more/Extra/e.png": "",
+    "mod/filelist.xml": """<contentpackage name="Mod">
+  <Item file="%ModDir%/Items/m.xml" />
+  <Submarine file="%ModDir%/Boat.sub" />
+  <Other file="%ModDir%/pic.png" />
+  <Submarine file="%ModDir%/Gone.sub" />
+</contentpackage>""",
+    "mod/Boat.sub": "\x1f not xml at all",
+    "mod/pic.png": "\x89PNG not xml",
+    "mod/Items/m.xml": """<Items>
+  <Item identifier="my_thing">
+    <Sprite texture="%ModDir:Local Pkg%/l.png" />
+    <DecorativeSprite texture="%ModDir:Workshop Pkg%/w.png" />
+    <DecorativeSprite texture="%ModDir:Extra Classic%/e.png" />
+    <DecorativeSprite texture="%ModDir:Gone Pkg%/g.png" />
+  </Item>
+</Items>""",
+}
+
+
+class AuditPackagesAndFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for rel, text in PACKAGE_FILES.items():
+            path = os.path.join(self.tmp.name, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        self.game = os.path.join(self.tmp.name, "game")
+        self.mod = os.path.join(self.tmp.name, "mod")
+        self.workshop = os.path.join(self.tmp.name, "workshop")
+        self.more = os.path.join(self.tmp.name, "more")
+        patcher = mock.patch.object(audit, "default_workshop_dirs", lambda: [self.workshop])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_only_xml_entries_are_parsed_and_others_must_exist(self):
+        r = audit.audit(self.game, self.mod)
+        self.assertEqual(r["errors"], ["Gone.sub: listed in mod filelist but not found"])
+        self.assertEqual(r["mod_items"], 1)
+
+    def test_other_packages_are_found_in_workshop_and_mods_dirs(self):
+        r = audit.audit(self.game, self.mod, [self.more])
+        broken = {value: detail for _, _, _, value, detail in r["d_broken"]}
+        self.assertEqual(set(broken), {"%ModDir:Gone Pkg%/g.png"})
+        detail = broken["%ModDir:Gone Pkg%/g.png"]
+        self.assertTrue(detail.startswith("refers to another package 'Gone Pkg', not installed (searched: "
+                                          "<game>/DLC; <game>/LocalMods; <game>/Mods; "), detail)
+        self.assertIn(audit._shown(self.workshop), detail)
+        self.assertTrue(detail.endswith(audit._shown(self.more) + ")"), detail)
+        without = audit.audit(self.game, self.mod)
+        self.assertEqual({v for _, _, _, v, _ in without["d_broken"]},
+                         {"%ModDir:Gone Pkg%/g.png", "%ModDir:Extra Classic%/e.png"})
+
+    def test_mods_dir_may_name_one_mod_folder(self):
+        r = audit.audit(self.game, self.mod, [os.path.join(self.more, "Extra")])
+        self.assertEqual({v for _, _, _, v, _ in r["d_broken"]}, {"%ModDir:Gone Pkg%/g.png"})
+
+    def test_cli_takes_repeatable_mods_dir(self):
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(audit.main([self.game, "--mod", self.mod, "--mods-dir", self.more,
+                                         "--mods-dir", self.workshop]), 0)
+        self.assertNotIn("Extra Classic", out.getvalue())
+        self.assertIn("Gone Pkg", out.getvalue())
+
+    def test_malformed_mod_filelist_exits_2_with_one_line(self):
+        with open(os.path.join(self.mod, "filelist.xml"), "w", encoding="utf-8") as fh:
+            fh.write("<contentpackage name=")
+        with redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(audit.main([self.game, "--mod", self.mod]), 2)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue().count("\n"), 1)
+        self.assertIn("filelist.xml is not well-formed XML", err.getvalue())
+
+    def test_default_workshop_folder_per_platform(self):
+        tail = os.path.join("Daedalic Entertainment GmbH", "Barotrauma", "WorkshopMods", "Installed")
+        home = os.path.expanduser("~")
+        cases = [
+            ("win32", {"LOCALAPPDATA": "C:/LAD"}, os.path.join("C:/LAD", tail)),
+            ("linux", {"XDG_DATA_HOME": "/xdg"}, os.path.join("/xdg", tail)),
+            ("linux", {}, os.path.join(home, ".local", "share", tail)),
+            ("darwin", {}, os.path.join(home, "Library", "Application Support", tail)),
+        ]
+        for platform, env, expected in cases:
+            clean = {k: v for k, v in os.environ.items() if k not in ("LOCALAPPDATA", "XDG_DATA_HOME")}
+            with mock.patch.object(audit.sys, "platform", platform), \
+                    mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+                self.assertEqual(REAL_WORKSHOP_DIRS(), [expected], platform)
+        with mock.patch.object(audit.sys, "platform", "win32"), mock.patch.dict(os.environ, clean, clear=True):
+            self.assertEqual(REAL_WORKSHOP_DIRS(), [])
 
 
 @unittest.skipUnless(os.path.isdir(os.environ.get("BAROTRAUMA_DIR", ""))

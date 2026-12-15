@@ -20,7 +20,9 @@ def _run(capsys: pytest.CaptureFixture[str], *args: object) -> tuple[int, str, s
 
 
 @pytest.fixture()
-def cache(tmp_path: Path) -> Path:
+def cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # A bare prefab map is used only when no game folder is named, so keep the user's out.
+    monkeypatch.delenv("BAROTRAUMA_DIR", raising=False)
     path = tmp_path / "prefabs.json"
     path.write_text(json.dumps(PREFABS), encoding="utf-8")
     return path
@@ -92,7 +94,7 @@ def test_diff_prints_the_change_graph(tmp_path: Path, capsys: pytest.CaptureFixt
     subfile.write_sub(after, edit(CLEAN_SUB, "</Submarine>", '  <Item identifier="lamp" ID="40" rect="5,6,16,16" />\n</Submarine>'))
     code, out, _ = _run(capsys, "diff", before, after)
     assert code == 0
-    assert "== Items added ==\n  + lamp@5,6\n" in out
+    assert "== Entities added ==\n  + Item lamp@5,6 #40\n" in out
 
 
 def test_channels_and_route(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -114,3 +116,36 @@ def test_channels_and_route(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     assert _run(capsys, "channels", out_path)[1].endswith("0 long diagonal wire(s)\n")
     code, _, err = _run(capsys, "route", out_path, "-o", tmp_path / "again.xml")
     assert code == 2 and "no long diagonal wire" in err
+
+
+BAD_INPUTS = {
+    "empty.xml": b"",
+    "empty.sub": b"",
+    "junk.xml": b"hello",
+    "junk.sub": b"hello",
+    "binary.xml": b"\xff\xfe\x00bin",
+    "broken-gzip.sub": b"\x1f\x8b\x08\x00garbage",
+    "other-root.xml": b"<Other />",
+}
+
+
+@pytest.mark.parametrize("name", [*BAD_INPUTS, "missing.xml"])
+@pytest.mark.parametrize("command", ["unpack", "pack", "check", "diff", "channels", "route"])
+def test_bad_input_exits_2_with_one_line(
+    tmp_path: Path, cache: Path, capsys: pytest.CaptureFixture[str], command: str, name: str
+) -> None:
+    path = tmp_path / name
+    if name in BAD_INPUTS:
+        path.write_bytes(BAD_INPUTS[name])
+    args: list[object] = {
+        "unpack": [path, "-o", tmp_path / "out.xml"],
+        "pack": [path, "-o", tmp_path / "out.sub"],
+        "check": [path, "--prefabs", cache],
+        "diff": [path, path],
+        "channels": [path],
+        "route": [path, "-o", tmp_path / "out.xml"],
+    }[command]
+    code, out, err = _run(capsys, command, *args)
+    assert code == 2 and out == ""
+    assert err.startswith("error: ") and err.count("\n") == 1, err
+    assert not (tmp_path / "out.xml").exists() and not (tmp_path / "out.sub").exists()

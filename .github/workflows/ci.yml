@@ -32,3 +32,36 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y lua5.2
       - run: lua5.2 plugins/baro-modding/skills/baro-lua/templates/run_tests.lua
+
+  moonsharp:
+    name: Lua test skeleton (MoonSharp 2.0.0)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch MoonSharp 2.0.0 from NuGet
+        run: |
+          $pkg = Join-Path $env:RUNNER_TEMP "moonsharp.2.0.0.nupkg"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/MoonSharp/2.0.0" -OutFile $pkg
+          $hash = (Get-FileHash -Algorithm SHA256 $pkg).Hash
+          if ($hash -ne "6BE871A1C30B36503900737D0B2C5C769942286A6E865D96A2A6912CA45AE060") { throw "unexpected package hash $hash" }
+          $dest = Join-Path $env:RUNNER_TEMP "moonsharp"
+          Expand-Archive -Path $pkg -DestinationPath $dest
+          "MOONSHARP_DLL=$(Join-Path $dest 'lib/netstandard1.6/MoonSharp.Interpreter.dll')" >> $env:GITHUB_ENV
+      - name: Skeleton passes
+        run: pwsh -NoProfile -File plugins/baro-modding/skills/baro-lua/scripts/run_moonsharp.ps1 -Dll $env:MOONSHARP_DLL
+      - name: A failing script exits 1
+        run: |
+          $failing = Join-Path $env:RUNNER_TEMP "failing.lua"
+          Set-Content -Path $failing -Value 'print("FAIL on purpose")', 'os.exit(1)'
+          pwsh -NoProfile -File plugins/baro-modding/skills/baro-lua/scripts/run_moonsharp.ps1 -Dll $env:MOONSHARP_DLL -Script $failing
+          if ($LASTEXITCODE -ne 1) { throw "expected exit code 1, got $LASTEXITCODE" }
+          exit 0
+      - run: python -m pip install pytest
+      - name: Runner exit-code tests
+        run: python -m pytest -q -rs tests/test_run_moonsharp.py

@@ -119,6 +119,40 @@ def game_dir_from(game_dir: Path | str | None = None) -> Path:
     return path
 
 
+def game_version_key(game_path: Path) -> str:
+    """Return the installed game's version text: Vanilla's `gameversion` and each DLC's."""
+    parts: list[str] = []
+    for filelist in [game_path / "Content" / "ContentPackages" / "Vanilla.xml"] + sorted(
+        game_path.glob("DLC/*/filelist.xml")
+    ):
+        try:
+            root = ET.parse(filelist).getroot()
+        except (ET.ParseError, OSError):
+            parts.append(f"{filelist.parent.name}=?")
+            continue
+        version = root.get("gameversion") or root.get("modversion") or ""
+        parts.append(f"{root.get('name') or filelist.parent.name}={version}")
+    return "; ".join(parts)
+
+
+def _read_cache(cache_path: Path) -> dict[str, object] | None:
+    """Return the cache's `{"game_dir", "version", "prefabs"}`, or None if unreadable.
+
+    A bare prefab map (an older cache) has no game folder or version, so it is
+    used only when no game folder is named.
+    """
+    try:
+        with cache_path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("prefabs"), dict):
+        return data
+    return {"prefabs": data}
+
+
 def prefabs(
     cache: Path | str | None = None,
     game_dir: Path | str | None = None,
@@ -126,8 +160,10 @@ def prefabs(
     """Load item prefab metadata from a JSON cache or scan the game install.
 
     Args:
-        cache: Optional path to a JSON prefab cache file. Read when it exists;
-            otherwise written (as a new file) after the scan.
+        cache: Optional path to a JSON prefab cache file. It records the game
+            folder and version it was built from; it is used when they match the
+            game folder, and rebuilt when they differ. With no game folder given
+            at all, an existing cache is used as it is.
         game_dir: Game folder; defaults to `BAROTRAUMA_DIR`.
 
     Returns:
@@ -138,12 +174,15 @@ def prefabs(
             if any game XML file fails to parse, or if zero prefabs are discovered.
     """
     cache_path = Path(cache) if cache else None
-    if cache_path is not None and cache_path.exists():
-        with cache_path.open("r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        return dict(data)
+    cached = _read_cache(cache_path) if cache_path is not None and cache_path.exists() else None
+    no_game = not (str(game_dir).strip() if game_dir else os.environ.get("BAROTRAUMA_DIR", "").strip())
+    if cached is not None and no_game:
+        return dict(cached["prefabs"])  # type: ignore[arg-type]
 
     game_path = game_dir_from(game_dir)
+    folder, version = str(game_path.resolve()), game_version_key(game_path)
+    if cached is not None and cached.get("game_dir") == folder and cached.get("version") == version:
+        return dict(cached["prefabs"])  # type: ignore[arg-type]
     prefab_map: PrefabMap = {}
     parse_errors: list[str] = []
 
@@ -173,7 +212,7 @@ def prefabs(
         raise RuntimeError(f"No item prefabs found under {game_path}; check the game folder")
 
     if cache_path is not None:
-        payload = json.dumps(prefab_map).encode("utf-8")
+        payload = json.dumps({"game_dir": folder, "version": version, "prefabs": prefab_map}).encode("utf-8")
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_name(cache_path.name + ".tmp")
         tmp.write_bytes(payload)
@@ -181,14 +220,16 @@ def prefabs(
     return prefab_map
 
 
-def mod_prefabs(mod_dir: Path | str) -> tuple[str, PrefabMap]:
+def mod_prefabs(mod_dir: Path | str) -> tuple[tuple[str, ...], PrefabMap]:
     """Load the item prefabs a mod's `filelist.xml` lists.
 
     Args:
         mod_dir: The mod folder (the one holding `filelist.xml`).
 
     Returns:
-        `(package name, prefab map)`; the map has the same form as `prefabs`.
+        `(package names, prefab map)`: the names are the package `name` then its
+        `altnames`, any of which a sub may require (`ContentPackage.cs:444-452`,
+        `NameMatches` at `:546-547`); the map has the same form as `prefabs`.
 
     Raises:
         RuntimeError: If the filelist or a listed items file cannot be read.
@@ -200,8 +241,12 @@ def mod_prefabs(mod_dir: Path | str) -> tuple[str, PrefabMap]:
     except (ET.ParseError, OSError) as err:
         raise RuntimeError(f"Failed to read {filelist}: {err}") from err
     name = (package.get("name") or "").strip()
+    altnames = [n.strip() for n in (package.get("altnames") or "").split(",") if n.strip()]
+    if not name and altnames:
+        name = altnames[0]  # the game names the package after its first altname
     if not name:
         raise RuntimeError(f"{filelist} has no package name")
+    names = tuple(dict.fromkeys([name] + altnames))
     prefab_map: PrefabMap = {}
     for entry in package:
         if entry.tag.lower() != "item":
@@ -216,7 +261,7 @@ def mod_prefabs(mod_dir: Path | str) -> tuple[str, PrefabMap]:
         except (ET.ParseError, OSError) as err:
             raise RuntimeError(f"Failed to read {path}: {err}") from err
         _scan_items_root(root, rel, prefab_map)
-    return name, prefab_map
+    return names, prefab_map
 
 
 class Sub:

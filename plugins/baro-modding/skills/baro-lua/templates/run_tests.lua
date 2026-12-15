@@ -65,13 +65,26 @@ local function clr_object(members)
     })
 end
 
--- Any other C# collection (a HashSet, a LINQ result): usable once in `for x in collection do`, with no Count,
--- no indexing and no GetEnumerator().
-local function clr_enumerable(values)
-    local i = 0
+-- Any other C# collection (a LINQ result, an IEnumerable a method returns): usable in `for x in collection do`,
+-- with no Count, no indexing and no GetEnumerator(). By default it can be walked only once, like a lazy LINQ
+-- query; walking it again is an error, so a mod that walks one twice fails here. Pass { rewalkable = true }
+-- for a stored collection such as a HashSet, which every `for` walks from the start.
+local function clr_enumerable(values, opts)
+    local rewalkable = opts and opts.rewalkable
+    local i, done = 0, false
     return function()
+        if done then
+            if not rewalkable then
+                error("collection already walked: store it in a table to walk it twice", 2)
+            end
+            i, done = 0, false
+        end
         i = i + 1
-        return values[i]
+        local value = values[i]
+        if value == nil then
+            done = true
+        end
+        return value
     end
 end
 
@@ -117,13 +130,17 @@ local function reset_stubs(opts)
             world.timers[#world.timers + 1] = { at = world.clock + ms / 1000, fn = fn }
         end,
     }
-    -- CharacterList is a List<Character>: every read returns a new table copy.
+    -- CharacterList is a List<Character>: every read returns a new table copy. Any other member is an error,
+    -- as on the game's own static class; add the members your mod uses.
     Character = setmetatable({}, {
         __index = function(_, key)
             if key == "CharacterList" then
                 return clr_list(world.characters)
             end
-            return nil
+            error("cannot access field " .. tostring(key) .. " of static userdata Character", 2)
+        end,
+        __newindex = function(_, key)
+            error("cannot set field " .. tostring(key) .. " of static userdata Character", 2)
         end,
     })
 end
@@ -231,6 +248,24 @@ test("a misspelled member is an error, as it is in game", function()
     local character = make_character(1)
     check("read raises", not pcall(function() return character.TeamId end))
     check("write raises", not pcall(function() character.Dead = true end))
+    check("static read raises", not pcall(function() return Character.CharacterLst end))
+    check("static write raises", not pcall(function() Character.CharacterList = {} end))
+end)
+
+test("a lazy collection walks once; a HashSet walks again", function()
+    local function walk(collection)
+        local n = 0
+        for _ in collection do
+            n = n + 1
+        end
+        return n
+    end
+    local lazy = clr_enumerable({ 1, 2 })
+    eq("first walk", walk(lazy), 2)
+    check("second walk raises", not pcall(walk, lazy))
+    local set = clr_enumerable({ 1, 2 }, { rewalkable = true })
+    eq("set first walk", walk(set), 2)
+    eq("set second walk", walk(set), 2)
 end)
 
 test("a multiplayer client registers nothing", function()

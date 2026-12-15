@@ -1,17 +1,62 @@
-"""`changegraph`: items, attributes, connections through circuit boxes, links and boxes."""
+"""`changegraph`: every entity matched by content, references, boxes and the catch-all."""
 
 from __future__ import annotations
+
+import re
 
 import changegraph
 from subfixtures import CLEAN_SUB, edit
 
+# CLEAN_SUB plus structure, hull, gap, waypoints and a docked shuttle.
+FULL_SUB = edit(
+    CLEAN_SUB,
+    "</Submarine>",
+    """  <Structure identifier="wall" ID="30" rect="0,100,64,16" />
+  <Hull identifier="" ID="31" rect="0,200,400,200" linked="32" />
+  <Gap identifier="" ID="32" rect="400,200,16,200" linked="31" />
+  <WayPoint ID="33" x="10" y="150" spawn="Path" linkedto0="34" gap="32" />
+  <WayPoint ID="34" x="90" y="150" spawn="Path" linkedto0="33" />
+  <LinkedSubmarine name="Shuttle" pos="0,-500" linkedto="1" originallinkedto="1" originalmyport="2">
+    <Item identifier="lamp" ID="1" rect="0,0,16,16" />
+    <Item identifier="button" ID="2" rect="50,0,16,16" linked="1" />
+  </LinkedSubmarine>
+</Submarine>""",
+)
 
-def test_identical_subs_have_no_changes() -> None:
-    cg = changegraph.compute_changegraph(CLEAN_SUB, CLEAN_SUB)
-    assert cg.added_items == cg.removed_items == ()
-    assert cg.item_attr_changes == cg.root_attr_changes == ()
-    assert cg.added_connections == cg.removed_connections == ()
-    assert cg.circuit_boxes == ()
+_ID_ATTR_RE = re.compile(r'\b(ID|linked|contained|w|linkedto\d*|originallinkedto|gap|ladders)="([0-9,;]*)"')
+
+
+def _renumber(xml_text: str, mapping: dict[int, int]) -> str:
+    """Rewrite every ID-valued attribute of the main sub, as the game's IdRemap does."""
+    head, sep, tail = xml_text.partition("<LinkedSubmarine")
+    inner, end, rest = tail.partition("</LinkedSubmarine>")
+    if sep:
+        # The shuttle's own items keep their ID space; only its parent-space attrs move.
+        opening, gt, body = inner.partition(">")
+        opening = re.sub(r'\b(linkedto|originallinkedto)="(\d+)"', lambda m: f'{m.group(1)}="{mapping[int(m.group(2))]}"', opening)
+        inner = opening + gt + body
+
+    def fix(match: re.Match[str]) -> str:
+        parts = re.split(r"([,;])", match.group(2))
+        new = "".join(str(mapping.get(int(p), p)) if p.isdigit() and p != "0" else p for p in parts)
+        return f'{match.group(1)}="{new}"'
+
+    return _ID_ATTR_RE.sub(fix, head) + sep + inner + end + _ID_ATTR_RE.sub(fix, rest)
+
+
+def _ids(xml_text: str) -> list[int]:
+    head = xml_text.split("<LinkedSubmarine")[0]
+    return sorted(int(m) for m in re.findall(r'\bID="(\d+)"', head))
+
+
+def _diff(before: str, after: str) -> str:
+    return changegraph.format_changegraph(changegraph.compute_changegraph(before, after))
+
+
+def test_identical_subs_say_so() -> None:
+    cg = changegraph.compute_changegraph(FULL_SUB, FULL_SUB)
+    assert cg.unchanged and cg.renumbered == 0
+    assert changegraph.format_changegraph(cg) == "No differences: the two subs are the same."
 
 
 def test_connections_are_flattened_through_the_circuit_box() -> None:
@@ -21,21 +66,107 @@ def test_connections_are_flattened_through_the_circuit_box() -> None:
     assert ((1, "power_out"), (2, "power")) in graph.power_edges
 
 
-def test_reports_each_kind_of_change() -> None:
+def test_shifted_ids_are_not_a_change() -> None:
+    shifted = _renumber(FULL_SUB, {i: i + 1000 for i in _ids(FULL_SUB)})
+    assert shifted != FULL_SUB
+    cg = changegraph.compute_changegraph(FULL_SUB, shifted)
+    assert cg.unchanged and cg.renumbered == len(_ids(FULL_SUB))
+    assert changegraph.format_changegraph(cg) == (
+        f"Note: IDs were renumbered on {len(_ids(FULL_SUB))} entities; entities are matched by content, "
+        "so that alone is not a change.\nNo differences: the two subs are the same apart from their IDs."
+    )
+
+
+def test_closed_id_gaps_are_not_a_change() -> None:
+    closed = _renumber(FULL_SUB, {old: n for n, old in enumerate(_ids(FULL_SUB), start=1)})
+    text = _diff(FULL_SUB, closed)
+    assert text.endswith("No differences: the two subs are the same apart from their IDs.")
+
+
+def test_a_renumbered_reference_to_another_entity_is_a_change() -> None:
+    shifted = _renumber(FULL_SUB, {i: i + 1000 for i in _ids(FULL_SUB)})
+    retargeted = edit(shifted, 'linkedto0="1034"', 'linkedto0="1031"')
+    text = _diff(FULL_SUB, retargeted)
+    assert "  ~ WayPoint WayPoint@10,150 linkedto0: 'WayPoint@90,150' -> 'Hull@0,200'" in text
+
+
+def test_reports_each_kind_of_item_change() -> None:
     after = edit(CLEAN_SUB, 'name="Test Sub"', 'name="Test Sub 2"')
     after = edit(after, '<Item identifier="lamp" ID="2" rect="100,0,16,16">', '<Item identifier="lamp" ID="2" rect="100,0,16,16" linked="3">')
-    after = edit(after, '<Wire nodes="208;-8;108;-8" />', '<Wire nodes="208;-8;150;-8;108;-8" />')
     after = edit(after, '<To name="signal_in1" target="0" />', '<To name="signal_in2" target="0" />')
     after = edit(after, '<InputNode pos="0,0" />', '<InputNode pos="0,0"><ConnectionLabelOverride name="signal_in1" value="Go" /></InputNode>')
     after = edit(after, "</Submarine>", '  <Item identifier="lamp" ID="40" rect="500,0,16,16" />\n</Submarine>')
-    cg = changegraph.compute_changegraph(CLEAN_SUB, after)
-    text = changegraph.format_changegraph(cg)
+    text = _diff(CLEAN_SUB, after)
     assert "  ~ Submarine.name: 'Test Sub' -> 'Test Sub 2'" in text
-    assert "  + lamp@500,0" in text
-    assert "  ~ lamp@100,0 linked: '' -> '3'" in text
+    assert "== Entities added ==\n  + Item lamp@500,0 #40\n" in text
     assert "  - andcomponent@0,0.signal_in1 <-> button@300,0.signal_out" in text
     assert "  + andcomponent@0,0.signal_in2 <-> button@300,0.signal_out" in text
-    assert "  + lamp@100,0 -> button@200,0" in text
+    assert "== Linked entities added ==\n  + lamp@100,0 -> button@200,0\n" in text
     assert "  * circuitbox@340,0 @340,0 (1 parts)\n    parts: andcomponent@0,0\n    inputs (1): signal_in1='Go'" in text
-    # Wires are not items in the diff: a re-drawn wire changes no connection.
-    assert "bluewire" not in text
+    assert "  ~ Item circuitbox@340,0 CircuitBox/InputNode/ConnectionLabelOverride.value: '' -> 'Go'" in text
+
+
+def test_reports_structures_hulls_gaps_and_waypoints() -> None:
+    after = edit(FULL_SUB, '  <Structure identifier="wall" ID="30" rect="0,100,64,16" />\n', "")
+    after = edit(after, 'rect="0,200,400,200"', 'rect="0,200,400,200" waterpercentage="50"')
+    after = edit(after, 'x="90" y="150" spawn="Path"', 'x="90" y="150" spawn="Human"')
+    after = edit(after, "</Submarine>", '  <Gap identifier="" ID="50" rect="0,300,64,16" />\n</Submarine>')
+    text = _diff(FULL_SUB, after)
+    assert "== Entities added ==\n  + Gap Gap@0,300 #50\n" in text
+    assert "== Entities removed ==\n  - Structure wall@0,100 #30\n" in text
+    assert "  ~ Hull Hull@0,200 waterpercentage: '' -> '50'" in text
+    assert "  ~ WayPoint WayPoint@90,150 spawn: 'Path' -> 'Human'" in text
+
+
+def test_reports_child_component_attributes() -> None:
+    after = edit(CLEAN_SUB, '<Holdable Attached="True" />', '<Holdable Attached="False" />')
+    after = edit(after, '<input name="power_in" />', '<input name="power_in" ispower="false" />')
+    text = _diff(CLEAN_SUB, after)
+    assert "  ~ Item circuitbox@340,0 Holdable.Attached: 'True' -> 'False'" in text
+    assert "  ~ Item battery@0,0 ConnectionPanel/input[power_in].ispower: '' -> 'false'" in text
+
+
+def test_redrawn_wires_are_counted_with_ids() -> None:
+    after = edit(CLEAN_SUB, '<Wire nodes="208;-8;108;-8" />', '<Wire nodes="208;-8;150;-8;108;-8" />')
+    after = edit(after, 'ID="10" rect="16,-16,42,16"', 'ID="10" rect="16,-20,42,16"')
+    text = _diff(CLEAN_SUB, after)
+    assert text == "== Redrawn wires ==\n  redrawn wires: 2: #10, #11"
+
+
+def test_moved_entity_keeps_its_id_and_identifier() -> None:
+    after = edit(FULL_SUB, 'ID="30" rect="0,100,64,16"', 'ID="30" rect="0,120,64,16"')
+    text = _diff(FULL_SUB, after)
+    assert text == "== Entities moved ==\n  > Structure wall@0,120 #30: position '0,100,64,16' -> '0,120,64,16'"
+
+
+def test_catch_all_reports_child_elements_and_wire_links() -> None:
+    after = edit(CLEAN_SUB, '<Item identifier="lamp" ID="5" rect="400,0,16,16">', '<Item identifier="lamp" ID="5" rect="400,0,16,16">\n    <LightComponent />')
+    text = _diff(CLEAN_SUB, after)
+    assert "== Other differences ==\n  ? Item lamp@400,0 #5: child elements added, removed or reordered" in text
+    swapped = edit(CLEAN_SUB, '<link w="11" />\n      </output>', '<link w="11" i="1" />\n      </output>')
+    assert _diff(CLEAN_SUB, swapped) == (
+        "== Other differences ==\n  ? Item button@200,0 #3: wire ends swapped (link end index changed)"
+    )
+
+
+def test_catch_all_reports_what_no_section_covers() -> None:
+    after = edit(CLEAN_SUB, '<link w="13" />\n      </input>', '<link w="13" extra="1" />\n      </input>')
+    assert _diff(CLEAN_SUB, after) == (
+        "== Other differences ==\n  ? Item lamp@400,0 #5: differs in a way the sections above do not show"
+    )
+
+
+def test_reordered_entities_print_a_note() -> None:
+    wall = '  <Structure identifier="wall" ID="30" rect="0,100,64,16" />\n'
+    after = edit(FULL_SUB, wall, "")
+    after = edit(after, '  <Item identifier="battery"', wall + '  <Item identifier="battery"')
+    assert _diff(FULL_SUB, after) == (
+        "Note: the entities are listed in a different order in the file.\n"
+        "No differences: the two subs are the same."
+    )
+
+
+def test_linked_submarine_contents_are_compared_inside_it() -> None:
+    after = edit(FULL_SUB, '<Item identifier="lamp" ID="1" rect="0,0,16,16" />', '<Item identifier="lamp" ID="1" rect="0,0,16,16" condition="5" />')
+    text = _diff(FULL_SUB, after)
+    assert text == "== LinkedSubmarine 'Shuttle': inside ==\n  == Attributes changed ==\n    ~ Item lamp@0,0 condition: '' -> '5'"

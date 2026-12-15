@@ -77,7 +77,7 @@ def test_reroute_follows_channels_and_keeps_the_ends() -> None:
 
 def test_reroute_keeps_crlf_and_bom() -> None:
     new_text, _ = wire_channels.reroute(with_crlf(SUB))
-    assert new_text.startswith("﻿<Submarine")
+    assert new_text.startswith("\ufeff<Submarine")
     assert "\n" not in new_text.replace("\r\n", "")
 
 

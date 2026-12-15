@@ -5,7 +5,8 @@
 # Without -Dll it uses the copy inside the installed "Lua For Barotrauma" Workshop item (id 2559634234): first
 # the Steam Workshop content folder, then the game's own copy under
 # %LOCALAPPDATA%\Daedalic Entertainment GmbH\Barotrauma\WorkshopMods\Installed.
-# The script sees arg[0] (its own path) and may end with os.exit(<code>).
+# The script sees arg[0] (its own path) and may end with os.exit(<code>). As in reference Lua, os.exit ends the
+# run at once, even inside a pcall.
 # Exit code: 0 when every test passes, 1 when a test fails or the script raises, 2 when the DLL or script is missing.
 param(
     [string]$Dll,
@@ -54,22 +55,24 @@ $scriptPath = (Resolve-Path -LiteralPath $Script).Path.Replace("\", "/")
 $lua = [MoonSharp.Interpreter.Script]::new([MoonSharp.Interpreter.CoreModules]::Preset_Complete)
 $lua.Options.DebugPrint = [Action[string]] { param($text) [Console]::Out.WriteLine($text) }
 
-# The tests read arg[0] to find the mod, and end with os.exit(1) on a failure.
+# The tests read arg[0] to find the mod, and end with os.exit(1) on a failure. os.exit leaves the process
+# directly: an exception would be caught by a pcall around it, and the script would run on.
 $argTable = [MoonSharp.Interpreter.Table]::new($lua)
 $argTable.Set([MoonSharp.Interpreter.DynValue]::NewNumber(0), [MoonSharp.Interpreter.DynValue]::NewString($scriptPath))
 $lua.Globals.Set("arg", [MoonSharp.Interpreter.DynValue]::NewTable($argTable))
-$script:exitCode = 0
 $osTable = $lua.Globals.Get("os").Table
 $osTable.Set("exit", [MoonSharp.Interpreter.DynValue]::NewCallback(
     [Func[MoonSharp.Interpreter.ScriptExecutionContext, MoonSharp.Interpreter.CallbackArguments, MoonSharp.Interpreter.DynValue]] {
         param($context, $arguments)
         $value = $arguments.RawGet(0, $true)
         # Lua's os.exit: a number is the status, false is failure, true or no argument is success.
-        $script:exitCode = if ($null -eq $value -or $value.Type -eq [MoonSharp.Interpreter.DataType]::Nil -or $value.Type -eq [MoonSharp.Interpreter.DataType]::Void) { 0 }
+        $code = if ($null -eq $value -or $value.Type -eq [MoonSharp.Interpreter.DataType]::Nil -or $value.Type -eq [MoonSharp.Interpreter.DataType]::Void) { 0 }
             elseif ($value.Type -eq [MoonSharp.Interpreter.DataType]::Number) { [int]$value.Number }
             elseif ($value.Type -eq [MoonSharp.Interpreter.DataType]::Boolean) { if ($value.Boolean) { 0 } else { 1 } }
             else { 1 }
-        throw [System.OperationCanceledException]::new("os.exit")
+        [Console]::Out.Flush()
+        [Console]::Error.Flush()
+        [Environment]::Exit($code)
     }))
 
 try {
@@ -78,10 +81,8 @@ try {
 catch {
     $inner = $_.Exception
     while ($inner.InnerException) { $inner = $inner.InnerException }
-    if ($inner -isnot [System.OperationCanceledException]) {
-        $message = if ($inner.PSObject.Properties["DecoratedMessage"] -and $inner.DecoratedMessage) { $inner.DecoratedMessage } else { $inner.Message }
-        [Console]::Error.WriteLine("MoonSharp error: $message")
-        exit 1
-    }
+    $message = if ($inner.PSObject.Properties["DecoratedMessage"] -and $inner.DecoratedMessage) { $inner.DecoratedMessage } else { $inner.Message }
+    [Console]::Error.WriteLine("MoonSharp error: $message")
+    exit 1
 }
-exit $script:exitCode
+exit 0
