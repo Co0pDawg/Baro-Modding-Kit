@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+*.bak
+*.tmp
+# Never commit game or mod files: the tools read them from the user's install at run time.
+*.sub
+prefabs.json

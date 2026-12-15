@@ -1,0 +1,36 @@
+# Publishing to the Steam Workshop
+
+The agent prepares everything. A person presses Publish: it is public and hard to take back.
+
+## Credit
+
+When the mod builds on someone else's work, put this at the very top of the Workshop page and the README:
+
+- that it isn't your original work
+- the original author, linked, then every fork in between, linked
+- that the art and design are theirs and will be removed if they ask
+
+Keep a `CREDITS.md` with the Workshop ids and what you used. Your code's licence doesn't cover their art, so say so. Tell the original authors the day you publish. If the mod has no stated terms, ask before you publish, not after. A mod built on DLC content also falls under the game's and the DLC's own terms, so read them.
+
+## The page
+
+- Requirements, including LuaCs and whether it is optional
+- Load order, spelled out. If two packages override the same thing, the one higher in the mod list wins. Two that define the same new identifier without an override give an error
+- What it isn't compatible with, including the original mod
+- Multiplayer: who needs it installed
+- Known issues, and where to report bugs (ask for the game version and mod list)
+
+Keep the text in the repo, so it changes with the mod. Steam limits a description to 8,000 characters. Use a square preview image under 1 MB.
+
+## Steps
+
+1. Finish the in-game test.
+2. Publish as Hidden.
+3. The game writes a `steamworkshopid` into `filelist.xml`. Commit it. Without it the next upload creates a second Workshop item.
+4. Publish add-ons the same way, and set their Required Items on the Steam page by hand.
+5. Turn off your local copy, subscribe to your own mod, and test that.
+6. Switch to Public.
+
+For each update, raise the mod version, write a change note and add a changelog entry.
+
+`altnames` in `filelist.xml` helps the game find a renamed mod, but only in local copies: a Workshop install replaces that line with its own (`Workshop.cs:493-506`). Choose the name before you publish.
