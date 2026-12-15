@@ -89,7 +89,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     text = subfile.read_sub_or_xml(target)
     try:
         prefabs = check.load_prefabs(args.prefabs, args.game)
-        mod_items = check.load_mod_items(args.mod or [])
+        mod_items = check.load_mod_items(args.mod or [], prefabs)
     except RuntimeError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2

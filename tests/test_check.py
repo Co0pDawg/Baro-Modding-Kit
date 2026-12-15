@@ -208,6 +208,24 @@ def test_mod_item_needs_its_package(tmp_path: Path) -> None:
     assert failures_of(required) == ["unknown prefab for wired item #2 ModLocker"]
 
 
+def test_mod_variant_of_a_game_item_takes_its_pins(tmp_path: Path) -> None:
+    folder = tmp_path / "mod"
+    (folder / "Items").mkdir(parents=True)
+    (folder / "filelist.xml").write_text(
+        '<contentpackage name="Big Batteries"><Item file="%ModDir%/Items/items.xml" /></contentpackage>',
+        encoding="utf-8",
+    )
+    (folder / "Items" / "items.xml").write_text(
+        '<Items><Item identifier="BigBattery" variantof="battery"><Sprite texture="x.png" /></Item></Items>',
+        encoding="utf-8",
+    )
+    mod_items = check.load_mod_items([folder], PREFABS)
+    assert mod_items == {"bigbattery": ("Big Batteries", PREFABS["battery"]["pins"])}
+    sub = edit(CLEAN_SUB, '<Item identifier="battery" ID="1"', '<Item identifier="BigBattery" ID="1"')
+    sub = edit(sub, 'requiredcontentpackages="Vanilla"', 'requiredcontentpackages="Vanilla,Big Batteries"')
+    assert failures_of(sub, mod_items=mod_items) == []
+
+
 def test_prefab_scan_reads_maxwires_and_writes_a_cache(tmp_path: Path) -> None:
     game = tmp_path / "game"
     (game / "Content" / "Items").mkdir(parents=True)

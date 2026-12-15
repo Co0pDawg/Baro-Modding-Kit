@@ -59,22 +59,33 @@ def load_prefabs(
     return dict(subnet.prefabs(cache=prefabs_path, game_dir=game_dir))
 
 
-def load_mod_items(mod_dirs: Iterable[Path | str]) -> dict[str, tuple[str, dict[str, list[object]]]]:
+def load_mod_items(
+    mod_dirs: Iterable[Path | str],
+    prefabs: Mapping[str, dict[str, object]] | None = None,
+) -> dict[str, tuple[str, dict[str, list[object]]]]:
     """Load the wired-item pins of each mod folder, keyed by lowercase identifier.
+
+    An item with no pins of its own takes them from its `variantof` chain, which
+    may run through the other mods given and the game's `prefabs`.
 
     Args:
         mod_dirs: Mod folders, each holding a `filelist.xml`.
+        prefabs: The game's prefabs, for `variantof` parents outside the mods.
 
     Returns:
         `{identifier: (package name, pins)}`; a later folder wins on a clash.
     """
-    result: dict[str, tuple[str, dict[str, list[object]]]] = {}
+    packages: dict[str, str] = {}
+    merged: dict[str, dict[str, object]] = dict(prefabs or {})
     for mod_dir in mod_dirs:
         package, prefab_map = subnet.mod_prefabs(mod_dir)
         for idf, entry in prefab_map.items():
-            pins = entry.get("pins")
-            result[idf] = (package, dict(pins) if isinstance(pins, dict) else {})
-    return result
+            packages[idf] = package
+            merged[idf] = entry
+    return {
+        idf: (package, dict(_resolve_prefab_pins(idf, merged) or {}))
+        for idf, package in packages.items()
+    }
 
 
 def _has_jb_or_dock_tag(elem: ET.Element) -> bool:
