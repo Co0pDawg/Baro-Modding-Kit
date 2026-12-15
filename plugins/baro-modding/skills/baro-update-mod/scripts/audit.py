@@ -17,6 +17,7 @@ Usage: python -I audit.py ["<Barotrauma folder>"] --mod <mod folder> [--mods-dir
                           [--out FILE [--force]]
 The game folder defaults to the BAROTRAUMA_DIR environment variable. Only .xml entries of the
 mod's filelist are read as XML; other listed files (.sub, .png, ...) are only checked to exist.
+Files in a <FileGroup> are read whether or not its <Conditional> holds.
 A %ModDir:Other Package% path is looked up in the game's DLC, LocalMods and Mods folders, the
 Workshop install folder (WorkshopMods/Installed under the game's user data folder), and each
 --mods-dir (a folder of mod folders, or one mod folder). The audit only reads; --out refuses to
@@ -150,11 +151,16 @@ def defs_of_root(root):
 
 
 def package_entries(filelist, moddir, game_dir, display_base):
-    """Return [(content type, absolute path or None, display path)] for one content package."""
+    """Return [(content type, absolute path or None, display path)] for one content package.
+
+    Files inside a <FileGroup> are included whether or not its conditions hold, like the game's own
+    ContentPackage.AllFiles.
+    """
     out = []
     root = ET.parse(filelist).getroot()
     own_names = own_package_names(root)
-    for e in root:
+    entries = [e for child in root for e in (child if local(child.tag) == "filegroup" else [child])]
+    for e in entries:
         f = get(e, "file")
         if not f:
             continue
@@ -763,7 +769,7 @@ def render(r):
 
     section("d. Broken asset paths",
             [f"- {f}:{owner}: {where} `{value}`: {detail}" for f, owner, where, value, detail in sorted(r["d_broken"])])
-    section("d. Asset paths that match only ignoring case (work on Windows, break on Linux)",
+    section("d. Asset paths that match only ignoring case (the game corrects these when it loads them)",
             [f"- {f}:{owner}: {where} `{value}`: {detail}" for f, owner, where, value, detail in sorted(r["d_case"])])
     section("e. Element names used by mod items/afflictions that no game item/affliction file uses",
             [f"- {f}:{ident}: <{tag}>" for f, ident, tag in sorted(r["e_elements"])])
