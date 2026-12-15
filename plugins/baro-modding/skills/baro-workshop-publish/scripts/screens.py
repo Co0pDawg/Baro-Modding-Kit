@@ -2,7 +2,7 @@
 
   pull --mod SEL (--last N | --since TIME)
         Copy the newest Steam F12 screenshots of Barotrauma (app 602960) into
-        <screenshotRoot>/<NN Mod Name>/ as <YYYYMMDD-HHMMSS>.jpg. TIME is "YYYY-MM-DD HH:MM[:SS]".
+        <screenshotRoot>/<NN[x] Mod Name>/ as <YYYYMMDD-HHMMSS>.<jpg|png>. TIME is "YYYY-MM-DD HH:MM[:SS]".
   list [--mod SEL]
         Show each mod's screenshots and which are already on the Workshop (.published.json).
 
@@ -19,23 +19,23 @@ Exit codes: 0 OK, 1 nothing to do or a file problem, 2 usage or config error.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
-from datetime import datetime
 import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import TypedDict
 
 _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import layout  # noqa: E402
+import layout
 
 APP_ID = "602960"
 MAX_IMAGE_BYTES = 1_000_000

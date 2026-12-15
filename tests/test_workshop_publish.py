@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import builtins
 import json
 import os
-from pathlib import Path
+import re
 import stat
+import subprocess
 import sys
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import layout
 import publish
 import pytest
 import screens
+from conftest import PUBLISH_SCRIPTS
 from workshopfixtures import GAME_VERSION, Desk
 
 
@@ -97,11 +101,19 @@ def test_parse_draft_kinds() -> None:
     d = layout.parse_draft(
         Path("23 Mod - A - description, 30 modules (Outpost, QOL).txt")
     )
-    assert d is not None and d.prefix == "23 Mod - A" and d.variant
+    assert d is not None and (d.prefix, d.version, d.tags) == (
+        "23 Mod - A",
+        None,
+        "Outpost, QOL",
+    )
     d = layout.parse_draft(Path("16 Sub - description 1.1.1 (Submarine).txt"))
     assert d is not None and (d.version, d.tags) == ("1.1.1", "Submarine")
     d = layout.parse_draft(Path("12 Locker - Descendant - change note.txt"))
-    assert d is not None and d.plain and d.prefix == "12 Locker - Descendant"
+    assert d is not None and (d.prefix, d.version, d.tags) == (
+        "12 Locker - Descendant",
+        None,
+        None,
+    )
     assert layout.parse_draft(Path("17 Mod - change log.txt")) is None
     assert layout.parse_draft(Path("UPDATE 02 Hold Fire - change note.txt")) is None
 
@@ -284,8 +296,10 @@ def test_ambiguous_or_missing_local_mod_stops_with_candidates(desk: Desk) -> Non
     desk.mod("EKUtilityArm", "EK Utility H&amp;H - Engineering Arm", "1.2.1", "5")
     plan = _plan(desk, "06d")
     assert plan.problems == [
-        "no LocalMods package is named 'EK Engineering Arm'; near matches: "
-        "EKUtilityArm (EK Utility H&H - Engineering Arm); pass --mod-dir"
+        (
+            "no LocalMods package is named 'EK Engineering Arm'; near matches: "
+            "EKUtilityArm (EK Utility H&H - Engineering Arm); pass --mod-dir"
+        )
     ]
     plan = _plan(desk, "06d", publish.Overrides(mod_dir=desk.local / "EKUtilityArm"))
     assert plan.ok, plan.problems
@@ -375,7 +389,7 @@ def test_move_to_done(desk: Desk) -> None:
 
 
 def test_publish_one_runs_the_after_steps(
-    desk: Desk, monkeypatch: pytest.MonkeyPatch
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _new_mod(desk)
     shots = desk.shots / "18 Supply Lines"
@@ -401,9 +415,16 @@ def test_publish_one_runs_the_after_steps(
     assert publish.publish_one(
         plan, desk.root / "fake.exe", datetime(2026, 12, 15, 12, 0)
     )
+    out = capsys.readouterr().out
+    assert f"published: {publish.ITEM_URL.format('42')}" in out
+    assert (
+        "Steam hides the item until you accept the Workshop legal agreement: open the link above."
+        in out
+    )
     assert [c[0] for c in calls] == ["publish"]
+    assert calls[0][-2:] == ["--timeout-minutes", "60"]
     assert jobs[0]["workshopId"] is None and jobs[0]["galleryFiles"] == [
-        str(shots / "20261215-120000.jpg")
+        str((shots / "20261215-120000.jpg").resolve())
     ]
     attrs = layout.filelist_attrs(desk.local / "SupplyLines" / "filelist.xml")
     assert (attrs["steamworkshopid"], attrs["modversion"], attrs["gameversion"]) == (
@@ -508,9 +529,9 @@ def test_failed_first_upload_prints_a_full_retry(
     out = capsys.readouterr().out
     assert "Item 42 was created and its id written to filelist.xml" in out
     for flag in (
-        f'--description "{plan.description}"',
-        f'--change-note "{plan.change_note}"',
-        f'--preview "{plan.preview}"',
+        f'--description "{plan.description.resolve()}"' if plan.description else "",
+        f'--change-note "{plan.change_note.resolve()}"' if plan.change_note else "",
+        f'--preview "{plan.preview.resolve()}"' if plan.preview else "",
         '--tags "gameplay mechanics, qol"',
         "--visibility public",
     ):
@@ -606,6 +627,7 @@ def test_after_step_failure_runs_the_others_and_reports(
     out = capsys.readouterr().out
     assert f"UPLOADED item 3855798324, but updating {filelist} failed" in out
     assert filelist.read_bytes() == before
+    assert not (filelist.parent / ".filelist.xml.tmp").exists()
     assert not (filelist.parent / "filelist.xml.tmp").exists()
     assert [i["file"] for i in screens.load_published(shots)["images"]] == ["a.jpg"]
     assert (
@@ -623,9 +645,11 @@ def test_published_id_without_filelist_id_stops(desk: Desk) -> None:
     (folder / ".published.json").write_text(
         json.dumps({"workshopId": "999", "images": []}), encoding="utf-8"
     )
-    assert _plan(desk, "18").problems == [
-        "published as item 999 per .published.json; filelist.xml has no steamworkshopid; add it or pass --mod-dir"
-    ]
+    problems = _plan(desk, "18").problems
+    assert len(problems) == 1
+    assert 'add steamworkshopid="999"' in problems[0]
+    assert str(desk.local / "SupplyLines" / "filelist.xml") in problems[0]
+    assert "delete" in problems[0] and "--mod-dir" not in problems[0]
 
 
 def test_done_history_without_filelist_id_stops(desk: Desk) -> None:
@@ -635,6 +659,7 @@ def test_done_history_without_filelist_id_stops(desk: Desk) -> None:
     assert len(problems) == 1 and problems[0].startswith(
         "done/ already holds published text"
     )
+    assert "add steamworkshopid to" in problems[0] and "--mod-dir" not in problems[0]
 
 
 @pytest.mark.parametrize("tags", ["", " , "])
@@ -731,7 +756,9 @@ def test_number_and_name_for_one_mod_publish_once(
     monkeypatch.setattr(publish, "game_running", lambda: False)
     calls: list[str] = []
 
-    def fake_publish(plan: Any, exe: Path, now: Any) -> bool:
+    def fake_publish(
+        plan: Any, exe: Path, now: Any, timeout_minutes: float = 60.0
+    ) -> bool:
         calls.append(plan.selector)
         return True
 
@@ -755,3 +782,630 @@ def test_yes_rechecks_the_game_before_each_upload(
     )
     assert publish.main(["18", "--yes", "--config", str(desk.config_path)]) == 1
     assert "STOP: Barotrauma is running" in capsys.readouterr().out
+
+
+# Review-fix coverage: strict UTF-8, parity, unreadable gallery, path resolution, batch safety,
+# ownership/timeout/repeats, validation branches, format_plan, game_running, --only-check-steam,
+# overrides, layout error paths.
+
+
+@pytest.mark.parametrize("with_bom", [False, True])
+def test_invalid_utf8_description_and_change_note_stop(
+    desk: Desk, with_bom: bool
+) -> None:
+    _new_mod(desk)
+    prefix = b"\xef\xbb\xbf" if with_bom else b""
+    bad = prefix + b"curly \x92 quote\r\n"
+    desc = (
+        desk.text
+        / "18 Supply Lines"
+        / "18 Supply Lines - description (Gameplay mechanics, QOL).txt"
+    )
+    note = desk.text / "18 Supply Lines" / "18 Supply Lines - change note.txt"
+    desc.write_bytes(bad)
+    note.write_bytes(bad)
+    problems = _plan(desk, "18").problems
+    assert f"{desc} is not UTF-8 (save it as UTF-8)" in problems
+    assert f"{note} is not UTF-8 (save it as UTF-8)" in problems
+
+
+def test_unreadable_gallery_image_stops_plan_and_only_fails_that_mod(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("PIL.Image")
+    _new_mod(desk)
+    _update_mod(desk)
+    shots = desk.shots / "18 Supply Lines"
+    shots.mkdir()
+    bad_img = shots / "empty.jpg"
+    bad_img.write_bytes(b"")
+    plan = _plan(desk, "18")
+    assert not plan.ok
+    assert any("unreadable gallery image" in p for p in plan.problems)
+    # Even if publish_one runs with a corrupted gallery file, prepare's OSError fails only that mod.
+    plan.problems.clear()
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: pytest.fail("uploader called for unreadable gallery"),
+    )
+    assert not publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
+    assert "STOP:" in capsys.readouterr().out
+
+
+def test_relative_paths_resolved_from_another_cwd(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _new_mod(desk)
+    work = desk.root / "other-cwd"
+    work.mkdir()
+    rel_desc = work / "rel-desc.txt"
+    rel_note = work / "rel-note.txt"
+    rel_prev = work / "rel-prev.png"
+    rel_desc.write_text("Desc.\r\n", encoding="utf-8")
+    rel_note.write_text("Note.\r\n", encoding="utf-8")
+    rel_prev.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 32)
+    rel_mod = work / "RelMod"
+    rel_mod.mkdir()
+    (rel_mod / "filelist.xml").write_text(
+        '<contentpackage name="Supply Lines" modversion="0.1.0" />', encoding="utf-8"
+    )
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    seen_jobs: list[dict[str, Any]] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        seen_jobs.append(json.loads(Path(args[2]).read_text(encoding="utf-8")))
+        return {"ok": True, "workshopId": "77", "created": True}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    code = publish.main(
+        [
+            "18",
+            "--yes",
+            "--config",
+            str(desk.config_path),
+            "--description",
+            "rel-desc.txt",
+            "--change-note",
+            "rel-note.txt",
+            "--preview",
+            "rel-prev.png",
+            "--mod-dir",
+            "RelMod",
+        ]
+    )
+    assert code == 0
+    job = seen_jobs[0]
+    assert job["localModDir"] == str(rel_mod.resolve())
+    assert job["descriptionFile"] == str(rel_desc.resolve())
+    assert job["changeNoteFile"] == str(rel_note.resolve())
+    assert job["previewFile"] == str(rel_prev.resolve())
+    # retry_hint also resolves relative paths directly.
+    plan = publish.Plan(
+        selector="18",
+        description=Path("rel-desc.txt"),
+        change_note=Path("rel-note.txt"),
+        preview=Path("rel-prev.png"),
+    )
+    hint = publish.retry_hint(plan, "77")
+    assert str(rel_desc.resolve()) in hint
+    assert str(rel_note.resolve()) in hint
+    assert str(rel_prev.resolve()) in hint
+
+
+def test_main_unexpected_exception_fails_only_that_mod(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    _update_mod(desk)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    published: list[str] = []
+
+    def flaky(
+        plan: publish.Plan, exe: Path, now: datetime, timeout_minutes: float = 60.0
+    ) -> bool:
+        if plan.selector == "18":
+            raise RuntimeError("disk vanished")
+        published.append(plan.selector)
+        return True
+
+    monkeypatch.setattr(publish, "publish_one", flaky)
+    code = publish.main(["18", "14", "--yes", "--config", str(desk.config_path)])
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "FAILED: unexpected error: disk vanished" in out
+    assert published == ["14"]
+
+
+def test_rewrite_local_filelist_write_failure_cleans_dot_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "filelist.xml"
+    path.write_text(
+        '<contentpackage name="Mod" modversion="1.0.0" />', encoding="utf-8"
+    )
+    real_write = Path.write_bytes
+
+    def fail_write(self: Path, data: bytes) -> int:
+        real_write(self, b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "write_bytes", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        publish.rewrite_local_filelist(path, "42", "1.0.1", GAME_VERSION)
+    assert not (tmp_path / ".filelist.xml.tmp").exists()
+
+
+def test_shared_filelist_cases_match_expected_bytes(tmp_path: Path) -> None:
+    fixture = (
+        PUBLISH_SCRIPTS.parent
+        / "uploader"
+        / "BaroWorkshopUpload.Tests"
+        / "filelist-cases.json"
+    )
+    cases = json.loads(fixture.read_text(encoding="utf-8"))
+    assert cases
+    for case in cases:
+        preamble = b"\xef\xbb\xbf" if case["bom"] else b""
+        path = tmp_path / f"{case['name']}.xml"
+        path.write_bytes(preamble + case["input"].encode("utf-8"))
+        data = path.read_bytes()
+        bom = data.startswith(b"\xef\xbb\xbf")
+        text = data[3 if bom else 0 :].decode("utf-8")
+        edited = publish.set_root_attributes(
+            text, dict(case["values"]), tuple(case["remove"])
+        )
+        actual_bytes = (b"\xef\xbb\xbf" if bom else b"") + edited.encode("utf-8")
+        expected_bytes = preamble + case["expected"].encode("utf-8")
+        assert actual_bytes == expected_bytes, case["name"]
+
+
+def test_csharp_parity_constants() -> None:
+    core = PUBLISH_SCRIPTS.parent / "uploader" / "BaroWorkshopUpload.Core"
+    job_cs = (core / "PublishJob.cs").read_text(encoding="utf-8")
+    editor_cs = (core / "FilelistEditor.cs").read_text(encoding="utf-8")
+    proto_cs = (core / "UploaderProtocol.cs").read_text(encoding="utf-8")
+
+    def const_int(text: str, name: str) -> int:
+        m = re.search(rf"const int {name} = ([\d_]+);", text)
+        assert m is not None, name
+        return int(m.group(1).replace("_", ""))
+
+    def string_list(text: str, name: str) -> tuple[str, ...]:
+        m = re.search(rf"{name}\s*=\s*\[(.*?)\];", text, re.DOTALL)
+        assert m is not None, name
+        return tuple(re.findall(r'"([^"]+)"', m.group(1)))
+
+    assert const_int(job_cs, "MaxTitleBytes") == publish.MAX_TITLE_BYTES
+    assert const_int(job_cs, "MaxDescriptionBytes") == publish.MAX_DESCRIPTION_BYTES
+    assert const_int(job_cs, "MaxChangeNoteBytes") == publish.MAX_CHANGE_NOTE_BYTES
+    assert const_int(job_cs, "MaxImageBytes") == screens.MAX_IMAGE_BYTES
+    assert string_list(job_cs, "AllowedTags") == publish.TAGS
+    assert string_list(job_cs, "Visibilities") == publish.VISIBILITIES
+    assert 'public const string FileName = "filelist.xml";' in editor_cs
+    assert '["expectedhash", "installtime"]' in editor_cs
+    m_timeout = re.search(r"const double DefaultTimeoutMinutes = ([\d.]+);", proto_cs)
+    assert m_timeout is not None
+    assert float(m_timeout.group(1)) == publish.DEFAULT_TIMEOUT_MINUTES
+
+
+def test_whitespace_only_title_modversion_and_description_stop(desk: Desk) -> None:
+    _new_mod(desk)
+    desk.draft(
+        "18 Supply Lines",
+        "18 Supply Lines - description (Gameplay mechanics, QOL).txt",
+        "   \r\n\t ",
+    )
+    (desk.local / "SupplyLines" / "filelist.xml").write_text(
+        '<contentpackage name="   " modversion="  " />', encoding="utf-8"
+    )
+    plan = _plan(desk, "18", publish.Overrides(mod_dir=desk.local / "SupplyLines"))
+    assert any("has no name" in p for p in plan.problems)
+    assert any("has no modversion" in p for p in plan.problems)
+    assert any(p.endswith("is empty") for p in plan.problems)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_sub", "is_warning"),
+    [
+        ("missing_preview", "does not exist", False),
+        ("bad_preview", "is not a PNG or JPEG", False),
+        ("no_title", "has no name", False),
+        ("long_title", "title is over 128 bytes", False),
+        ("no_modversion", "has no modversion", False),
+        ("semi_modversion", "may not contain ';' or '='", False),
+        ("eq_modversion", "may not contain ';' or '='", False),
+        ("unreadable_desc", "cannot read", False),
+        ("empty_desc", "is empty", False),
+        ("empty_note", "change note", False),
+        ("long_note", "Steam allows 8000", False),
+        ("note_version_warn", "change note text starts with 0.0.9", True),
+        ("no_pillow_gallery", "install Pillow", False),
+    ],
+)
+def test_plan_mod_validation_branches(
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    expected_sub: str,
+    is_warning: bool,
+) -> None:
+    _new_mod(desk)
+    ov: publish.Overrides | None = None
+    if scenario == "missing_preview":
+        ov = publish.Overrides(preview=desk.root / "nope.png")
+    elif scenario == "bad_preview":
+        desk.preview("18 Supply Lines.png", b"not an image")
+    elif scenario == "no_title":
+        (desk.local / "SupplyLines" / "filelist.xml").write_text(
+            '<contentpackage name="" modversion="0.1.0" />', encoding="utf-8"
+        )
+        ov = publish.Overrides(mod_dir=desk.local / "SupplyLines")
+    elif scenario == "long_title":
+        (desk.local / "SupplyLines" / "filelist.xml").write_text(
+            f'<contentpackage name="{"A" * 129}" modversion="0.1.0" />',
+            encoding="utf-8",
+        )
+        ov = publish.Overrides(mod_dir=desk.local / "SupplyLines")
+    elif scenario == "no_modversion":
+        (desk.local / "SupplyLines" / "filelist.xml").write_text(
+            '<contentpackage name="Supply Lines" modversion="" />', encoding="utf-8"
+        )
+    elif scenario == "semi_modversion":
+        desk.mod("SupplyLines", "Supply Lines", "0.1;0")
+    elif scenario == "eq_modversion":
+        desk.mod("SupplyLines", "Supply Lines", "0.1=0")
+    elif scenario == "unreadable_desc":
+        ov = publish.Overrides(description=desk.root / "missing-desc.txt")
+    elif scenario == "empty_desc":
+        desk.draft(
+            "18 Supply Lines",
+            "18 Supply Lines - description (Gameplay mechanics, QOL).txt",
+            "",
+        )
+    elif scenario == "empty_note":
+        desk.draft("18 Supply Lines", "18 Supply Lines - change note.txt", "  \r\n")
+    elif scenario == "long_note":
+        desk.draft("18 Supply Lines", "18 Supply Lines - change note.txt", "x" * 8001)
+    elif scenario == "note_version_warn":
+        desk.draft(
+            "18 Supply Lines",
+            "18 Supply Lines - change note.txt",
+            "0.0.9: wrong header.\r\n",
+        )
+    elif scenario == "no_pillow_gallery":
+        shots = desk.shots / "18 Supply Lines"
+        shots.mkdir()
+        (shots / "huge.jpg").write_bytes(
+            b"\xff\xd8\xff" + b"0" * screens.MAX_IMAGE_BYTES
+        )
+        real_import = builtins.__import__
+
+        def no_pil(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "PIL" or name.startswith("PIL."):
+                raise ImportError("no PIL")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", no_pil)
+
+    plan = _plan(desk, "18", ov)
+    bucket = plan.warnings if is_warning else plan.problems
+    assert any(expected_sub in msg for msg in bucket), (scenario, bucket)
+
+
+def test_format_plan_new_and_update_fields(desk: Desk) -> None:
+    _new_mod(desk)
+    shots = desk.shots / "18 Supply Lines"
+    shots.mkdir()
+    (shots / "s1.jpg").write_bytes(b"\xff\xd8\xff" + b"1" * 10)
+    new_lines = "\n".join(publish.format_plan(_plan(desk, "18")))
+    assert "== 18 Supply Lines: READY" in new_lines
+    assert f"LocalMods:    {desk.local / 'SupplyLines'}" in new_lines
+    assert "title:        Supply Lines" in new_lines
+    assert "version:      0.1.0 (new item)" in new_lines
+    assert f"game version: {GAME_VERSION}" in new_lines
+    assert (
+        "description:  18 Supply Lines - description (Gameplay mechanics, QOL).txt (7 bytes)"
+        in new_lines
+    )
+    assert "change note:  18 Supply Lines - change note.txt" in new_lines
+    assert "      | First release." in new_lines
+    assert "tags:         gameplay mechanics, qol" in new_lines
+    assert f"preview:      {desk.previews / '18 Supply Lines.png'}" in new_lines
+    assert f"gallery:      s1.jpg (13 bytes) (from {shots})" in new_lines
+    assert "visibility:   public" in new_lines
+
+    desk.draft("14 Suits", "14 Suits - change note 1.0.1.txt", "1.0.1: fix.\r\n")
+    desk.mod("Suits", "Suits", "1.0.1", "3855798324")
+    upd_lines = "\n".join(publish.format_plan(_plan(desk, "14")))
+    assert "== 14 Suits: READY" in upd_lines
+    assert (
+        f"version:      1.0.1 (update of 3855798324 ({publish.ITEM_URL.format('3855798324')}))"
+        in upd_lines
+    )
+    assert "description:  unchanged" in upd_lines
+    assert "tags:         unchanged" in upd_lines
+    assert "preview:      unchanged" in upd_lines
+    assert f"gallery:      none (from {desk.shots / '14 Suits'})" in upd_lines
+    assert "visibility:   unchanged" in upd_lines
+
+
+def test_game_running_tasklist_and_ps(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(publish.os, "name", "nt")
+    monkeypatch.setattr(
+        publish.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, stdout='"Barotrauma.exe","1234","Console","1","100 K"\n', stderr=""
+        ),
+    )
+    assert publish.game_running() is True
+
+    monkeypatch.setattr(
+        publish.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, stdout="INFO: No tasks are running\n", stderr=""
+        ),
+    )
+    assert publish.game_running() is False
+
+    monkeypatch.setattr(
+        publish.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 1, stdout="", stderr="ERROR: access denied"
+        ),
+    )
+    assert publish.game_running() is True
+    assert "could not check whether Barotrauma is running" in capsys.readouterr().err
+
+    def boom(*a: Any, **kw: Any) -> Any:
+        raise OSError("missing tasklist")
+
+    monkeypatch.setattr(publish.subprocess, "run", boom)
+    assert publish.game_running() is True
+    assert "could not check whether Barotrauma is running" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(
+    os.name == "nt" and sys.version_info < (3, 12),
+    reason="PosixPath cannot be built on Windows before Python 3.12",
+)
+def test_game_running_ps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(publish.os, "name", "posix")
+    monkeypatch.setattr(
+        publish.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            a[0], 0, stdout="bash\nBarotrauma\n", stderr=""
+        ),
+    )
+    assert publish.game_running() is True
+
+
+def test_only_check_steam_and_check_steam(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _update_mod(desk)
+    monkeypatch.setattr(publish, "game_running", lambda: True)
+    assert (
+        publish.main(["14", "--only-check-steam", "--config", str(desk.config_path)])
+        == 1
+    )
+    assert "Barotrauma is running" in capsys.readouterr().err
+
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    seen_args: list[list[str]] = []
+
+    def fake_ok(exe: Path, args: list[str]) -> dict[str, Any]:
+        seen_args.append(args)
+        return {
+            "ok": True,
+            "item": {
+                "title": "Assigned Suits",
+                "tags": ["qol"],
+                "visibility": "public",
+                "metadata": "gameversion=1.15.38.1;modversion=1.0.1",
+                "ownedByUser": True,
+            },
+        }
+
+    monkeypatch.setattr(publish, "run_uploader", fake_ok)
+    code = publish.main(
+        [
+            "14",
+            "--only-check-steam",
+            "--timeout-minutes",
+            "15",
+            "--config",
+            str(desk.config_path),
+        ]
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert seen_args == [["check", "--item", "3855798324", "--timeout-minutes", "15"]]
+    assert "warning: this version is already published" in out
+
+    # Unowned item stops with exit 1.
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: {
+            "ok": True,
+            "item": {"title": "Forked", "ownedByUser": False},
+        },
+    )
+    assert publish.check_steam([_plan(desk, "14")], desk.root / "fake.exe") == 1
+    assert (
+        "item 3855798324 belongs to another account (a fork?): remove steamworkshopid to publish as a new item"
+        in capsys.readouterr().out
+    )
+
+    # Check failure returns 1; no update targets runs bare check.
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: {"ok": False, "error": "Steam offline"},
+    )
+    assert publish.check_steam([_plan(desk, "14")], desk.root / "fake.exe") == 1
+    assert "check failed: Steam offline" in capsys.readouterr().out
+
+    _new_mod(desk)
+    monkeypatch.setattr(
+        publish, "run_uploader", lambda exe, args: {"ok": True, "steamId": "123"}
+    )
+    assert publish.check_steam([_plan(desk, "18")], desk.root / "fake.exe") == 0
+
+
+def test_unowned_workshop_item_stops_publish_one(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _update_mod(desk)
+    calls: list[str] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        return {"ok": True, "item": {"title": "Other Mod", "ownedByUser": False}}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert not publish.publish_one(
+        _plan(desk, "14"), desk.root / "fake.exe", datetime(2026, 12, 15)
+    )
+    assert calls == ["check"]
+    assert (
+        "STOP: item 3855798324 belongs to another account (a fork?): remove steamworkshopid to publish as a new item"
+        in capsys.readouterr().out
+    )
+
+
+def test_stop_repeats_keys_on_workshop_id_and_local_folder(desk: Desk) -> None:
+    desk.draft("06 EK", "06a EK Base - change note 1.0.0.txt")
+    desk.draft("06 EK", "06b EK Addon - change note 1.0.0.txt")
+    desk.mod("EKBase", "EK Base", "1.0.0", "555")
+    desk.mod("EKAddon", "EK Addon", "1.0.0", "555")
+    p1 = _plan(desk, "06a")
+    p2 = _plan(desk, "06b")
+    publish.stop_repeats([p1, p2])
+    assert p1.ok
+    assert any("same mod as selector '06a'" in p for p in p2.problems)
+
+    # Local-only repeat key (two plans pointing at the same LocalMods folder with no text).
+    local = layout.LocalMod(desk.local / "EKBase", "EK Base", "1.0.0", None, {})
+    a = publish.Plan(selector="a", local=local)
+    b = publish.Plan(selector="b", local=local)
+    publish.stop_repeats([a, b])
+    assert a.ok and any("same mod as selector 'a'" in p for p in b.problems)
+
+
+def test_timeout_minutes_validation(desk: Desk) -> None:
+    with pytest.raises(SystemExit):
+        publish.main(
+            ["18", "--timeout-minutes", "0", "--config", str(desk.config_path)]
+        )
+    with pytest.raises(SystemExit):
+        publish.main(
+            ["18", "--timeout-minutes", "-2", "--config", str(desk.config_path)]
+        )
+
+
+def test_override_flags_visibility_preview_and_mod_dir(desk: Desk) -> None:
+    _update_mod(desk)
+    custom_preview = desk.preview("custom.png")
+    plan = _plan(
+        desk,
+        "14",
+        publish.Overrides(visibility="private", preview=custom_preview),
+    )
+    assert plan.ok and plan.visibility == "private" and plan.preview == custom_preview
+
+    empty_dir = desk.root / "empty-mod"
+    empty_dir.mkdir()
+    bad_plan = _plan(desk, "14", publish.Overrides(mod_dir=empty_dir))
+    assert any("has no readable filelist.xml" in p for p in bad_plan.problems)
+
+
+def test_misc_branches_move_outside_id_mismatch_and_sibling_shot_folders(
+    desk: Desk,
+) -> None:
+    outside = desk.root / "outside.txt"
+    outside.write_text("hi", encoding="utf-8")
+    folder = desk.text / "19 Suits"
+    folder.mkdir()
+    assert publish.move_to_done([outside], folder) == [
+        f"left {outside} where it is (not in 19 Suits)"
+    ]
+
+    _update_mod(desk)
+    shots = desk.shots / "14 Assigned Suits"
+    shots.mkdir()
+    (shots / ".published.json").write_text(
+        json.dumps({"workshopId": "111", "images": []}), encoding="utf-8"
+    )
+    assert any(
+        ".published.json records item 111 but filelist.xml has 3855798324" in w
+        for w in _plan(desk, "14").warnings
+    )
+
+    desk.draft("06 EK", "06a EK Base - change note 1.0.0.txt", where="done")
+    desk.draft("06 EK", "06d EK Arm - change note 1.2.1.txt")
+    desk.mod("Arm", "EK Arm", "1.2.1", "5")
+    (desk.shots / "06 EK").mkdir()
+    (desk.shots / "06a EK Base").mkdir()
+    (desk.shots / "06d EK Arm").mkdir()
+    warnings = _plan(desk, "06d").warnings
+    assert warnings == [
+        f"screenshots in {desk.shots / '06 EK'} are not used; this mod's gallery folder is {desk.shots / '06d EK Arm'}"
+    ]
+
+
+def test_layout_error_paths(
+    desk: Desk, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(layout.LayoutError, match="no config"):
+        layout.load_config(tmp_path / "missing.json")
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(layout.LayoutError, match="cannot read the config"):
+        layout.load_config(bad)
+    bad.write_text("[]", encoding="utf-8")
+    with pytest.raises(layout.LayoutError, match="JSON object"):
+        layout.load_config(bad)
+    bad.write_text("{}", encoding="utf-8")
+    with pytest.raises(layout.LayoutError, match="is missing"):
+        layout.load_config(bad)
+    cfg = dict(desk.config)
+    cfg["steamScreenshots"] = 123  # type: ignore[typeddict-item]
+    bad.write_text(json.dumps(cfg), encoding="utf-8")
+    with pytest.raises(layout.LayoutError, match="steamScreenshots"):
+        layout.load_config(bad)
+
+    with pytest.raises(layout.LayoutError, match="is not a folder"):
+        layout.text_folders(tmp_path / "no-text")
+    with pytest.raises(layout.LayoutError, match="is not a folder"):
+        layout.local_mods(tmp_path / "no-local")
+
+    # Unreadable filelist.xml is skipped with a note on stderr.
+    broken = desk.local / "Broken"
+    broken.mkdir()
+    (broken / "filelist.xml").write_text("<not closed", encoding="utf-8")
+    layout.local_mods(desk.local)
+    assert "skipped unreadable" in capsys.readouterr().err
+
+    # Multiple draft prefixes for one letter stop resolve_selector.
+    desk.draft("08 Multi", "08a First Name - change note.txt")
+    desk.draft("08 Multi", "08a Second Name - change note.txt")
+    with pytest.raises(layout.LayoutError, match="use several names"):
+        layout.resolve_selector(desk.text, "08a")
+
+    # installed_game_version error paths.
+    with pytest.raises(layout.LayoutError, match="cannot read"):
+        layout.installed_game_version(tmp_path / "no-game")
+    no_ver = tmp_path / "no-ver"
+    no_ver.mkdir()
+    (no_ver / "Barotrauma.deps.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(layout.LayoutError, match="names no Barotrauma/<version>"):
+        layout.installed_game_version(no_ver)

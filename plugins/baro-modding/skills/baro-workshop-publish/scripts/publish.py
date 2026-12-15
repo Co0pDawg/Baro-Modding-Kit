@@ -13,9 +13,9 @@ Overrides, for one SEL only: --description FILE, --change-note FILE, --preview F
 The config (default %APPDATA%/baro-workshop-publish/config.json, see config.example.json) names
 the game, LocalMods, Workshop Text, preview and screenshot folders. The rules for which files are
 used are in ../SKILL.md. A mod with any problem is skipped; the others go ahead.
-After an upload: the LocalMods filelist.xml gets modversion and steamworkshopid (as the game
-writes them), the used description and change note move into done/, and uploaded gallery images
-are recorded in the screenshot folder's .published.json.
+After an upload: the LocalMods filelist.xml gets modversion, steamworkshopid and gameversion
+and drops expectedhash and installtime (as the game does), the used description and change note
+move into done/, and uploaded gallery images are recorded in the screenshot folder's .published.json.
 
 Usage: python -I publish.py SEL [SEL ...] [--yes | --only-check-steam] [options]
 Exit codes: 0 every mod ready (or published), 1 a mod stopped or failed, 2 usage or config error.
@@ -24,29 +24,29 @@ Exit codes: 0 every mod ready (or published), 1 a mod stopped or failed, 2 usage
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from datetime import datetime
 import json
+import math
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-from typing import Any
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import layout  # noqa: E402
-import screens  # noqa: E402
+import layout
+import screens
 
-APP_ID = 602960
 # SteamManager.Workshop.Tags (BarotraumaClient/ClientSource/Steam/Workshop.cs): case-insensitive,
 # otherwise exact. The game sends the selected ones in lower case.
 TAGS = (
@@ -59,6 +59,7 @@ VISIBILITIES = ("public", "friends", "private", "unlisted")
 MAX_DESCRIPTION_BYTES = 8000  # k_cchPublishedDocumentDescriptionMax
 MAX_CHANGE_NOTE_BYTES = 8000  # k_cchPublishedDocumentChangeDescriptionMax
 MAX_TITLE_BYTES = 128  # k_cchPublishedDocumentTitleMax is 129 including the terminator
+DEFAULT_TIMEOUT_MINUTES = 60.0
 UPLOADER = (
     Path(_SCRIPTS).parent
     / "uploader"
@@ -237,9 +238,10 @@ def plan_mod(
         plan.problems.append(str(err))
         return plan
     plan.text = mod
-    plan.gallery_dir = screens.mod_folder(Path(config["screenshotRoot"]), mod)
+    gallery_dir = screens.mod_folder(Path(config["screenshotRoot"]), mod)
+    plan.gallery_dir = gallery_dir
     try:
-        record = screens.load_published(plan.gallery_dir)
+        record = screens.load_published(gallery_dir)
     except layout.LayoutError as err:
         plan.problems.append(str(err))
         record = screens.PublishedRecord(workshopId=None, images=[], pending=False)
@@ -285,11 +287,11 @@ def plan_mod(
     plan.title = local.name
     plan.version = local.version
     plan.workshop_id = local.workshop_id
-    if not plan.title:
+    if not plan.title.strip():
         plan.problems.append(f"{local.folder / 'filelist.xml'} has no name")
     elif len(plan.title.encode("utf-8")) > MAX_TITLE_BYTES:
         plan.problems.append(f"title is over {MAX_TITLE_BYTES} bytes")
-    if not plan.version:
+    if not plan.version.strip():
         plan.problems.append(f"{local.folder / 'filelist.xml'} has no modversion")
     elif ";" in plan.version or "=" in plan.version:
         plan.problems.append(f"modversion {plan.version!r} may not contain ';' or '='")
@@ -304,13 +306,15 @@ def plan_mod(
     if plan.new and record["workshopId"]:
         plan.problems.append(
             f"published as item {record['workshopId']} per {screens.PUBLISHED_FILE}; filelist.xml has no "
-            "steamworkshopid; add it or pass --mod-dir"
+            f'steamworkshopid: add steamworkshopid="{record["workshopId"]}" to {local.folder / "filelist.xml"}, '
+            f"or delete {gallery_dir / screens.PUBLISHED_FILE} if the Workshop item was removed on purpose"
         )
     if plan.new and mod.done:
         names = "; ".join(d.path.name for d in mod.done)
         plan.problems.append(
-            f"done/ already holds published text ({names}); filelist.xml has no steamworkshopid; "
-            "add it or pass --mod-dir"
+            f"done/ already holds published text ({names}); filelist.xml has no steamworkshopid: "
+            f"add steamworkshopid to {local.folder / 'filelist.xml'}, "
+            "or remove those done/ files if the Workshop item was removed on purpose"
         )
     plan.pending = bool(record["pending"]) and record["workshopId"] == plan.workshop_id
     _warn_other_shot_folders(plan, Path(config["screenshotRoot"]), mod)
@@ -328,6 +332,7 @@ def _warn_other_shot_folders(plan: Plan, root: Path, mod: layout.ModText) -> Non
     number = re.match(r"\d+", mod.prefix)
     if number is None or not root.is_dir():
         return
+    sibling_prefixes = layout.folder_prefixes(mod.folder)
     for folder in sorted(root.iterdir()):
         m = re.match(r"(\d+)[a-z]? ", folder.name, re.IGNORECASE)
         if (
@@ -335,6 +340,7 @@ def _warn_other_shot_folders(plan: Plan, root: Path, mod: layout.ModText) -> Non
             and m is not None
             and int(m.group(1)) == int(number.group(0))
             and folder.name != mod.prefix
+            and folder.name not in sibling_prefixes
         ):
             plan.warnings.append(
                 f"screenshots in {folder} are not used; this mod's gallery folder is {plan.gallery_dir}"
@@ -356,16 +362,24 @@ def _pick_text(plan: Plan, mod: layout.ModText, ov: Overrides, version: str) -> 
         plan.description = desc_draft.path if desc_draft else None
     if plan.description is not None:
         try:
-            plan.description_bytes = len(text_bytes(plan.description))
+            raw = text_bytes(plan.description)
         except OSError as err:
             plan.problems.append(f"cannot read {plan.description}: {err}")
         else:
-            if plan.description_bytes > MAX_DESCRIPTION_BYTES:
+            try:
+                desc_text = raw.decode("utf-8")
+            except UnicodeDecodeError:
                 plan.problems.append(
-                    f"description is {plan.description_bytes} bytes (CRLF counted); Steam allows {MAX_DESCRIPTION_BYTES}"
+                    f"{plan.description} is not UTF-8 (save it as UTF-8)"
                 )
-            elif plan.description_bytes == 0:
-                plan.problems.append(f"{plan.description.name} is empty")
+            else:
+                plan.description_bytes = len(raw)
+                if not desc_text.strip():
+                    plan.problems.append(f"{plan.description.name} is empty")
+                elif plan.description_bytes > MAX_DESCRIPTION_BYTES:
+                    plan.problems.append(
+                        f"description is {plan.description_bytes} bytes (CRLF counted); Steam allows {MAX_DESCRIPTION_BYTES}"
+                    )
     if ov.change_note is not None:
         plan.change_note = ov.change_note
     else:
@@ -381,18 +395,26 @@ def _pick_text(plan: Plan, mod: layout.ModText, ov: Overrides, version: str) -> 
         except OSError as err:
             plan.problems.append(f"cannot read {plan.change_note}: {err}")
         else:
-            plan.change_note_text = raw.decode("utf-8", errors="replace")
-            if not plan.change_note_text.strip():
-                plan.problems.append(f"change note {plan.change_note.name} is empty")
-            elif len(raw) > MAX_CHANGE_NOTE_BYTES:
+            try:
+                plan.change_note_text = raw.decode("utf-8")
+            except UnicodeDecodeError:
                 plan.problems.append(
-                    f"change note is {len(raw)} bytes; Steam allows {MAX_CHANGE_NOTE_BYTES}"
+                    f"{plan.change_note} is not UTF-8 (save it as UTF-8)"
                 )
-            named = re.match(rf"\s*({layout.VERSION})\s*:", plan.change_note_text)
-            if named is not None and named.group(1) != version:
-                plan.warnings.append(
-                    f"the change note text starts with {named.group(1)} but modversion is {version}"
-                )
+            else:
+                if not plan.change_note_text.strip():
+                    plan.problems.append(
+                        f"change note {plan.change_note.name} is empty"
+                    )
+                elif len(raw) > MAX_CHANGE_NOTE_BYTES:
+                    plan.problems.append(
+                        f"change note is {len(raw)} bytes; Steam allows {MAX_CHANGE_NOTE_BYTES}"
+                    )
+                named = re.match(rf"\s*({layout.VERSION})\s*:", plan.change_note_text)
+                if named is not None and named.group(1) != version:
+                    plan.warnings.append(
+                        f"the change note text starts with {named.group(1)} but modversion is {version}"
+                    )
     tag_text = (
         ov.tags if ov.tags is not None else (desc_draft.tags if desc_draft else None)
     )
@@ -443,9 +465,23 @@ def _pick_images(
         if size < screens.MAX_IMAGE_BYTES and screens.image_kind(image) is not None:
             continue
         if have_pillow:
-            plan.warnings.append(
-                f"{image.name} ({size} bytes) will be shrunk to a JPEG copy under 1 MB"
-            )
+            from PIL import Image
+
+            try:
+                with Image.open(image) as opened:
+                    opened.verify()
+            except (
+                OSError,
+                ValueError,
+                SyntaxError,
+                EOFError,
+                Image.DecompressionBombError,
+            ) as err:
+                plan.problems.append(f"unreadable gallery image {image}: {err}")
+            else:
+                plan.warnings.append(
+                    f"{image.name} ({size} bytes) will be shrunk to a JPEG copy under 1 MB"
+                )
         else:
             plan.problems.append(f"{image} is {size} bytes: {screens.PILLOW_HINT}")
 
@@ -499,14 +535,16 @@ def build_job(
     if plan.local is None or plan.change_note is None:
         raise ValueError("plan is not ready")
     return {
-        "localModDir": str(plan.local.folder),
+        "localModDir": str(plan.local.folder.resolve()),
         "workshopId": plan.workshop_id,
         "title": plan.title,
-        "descriptionFile": str(plan.description) if plan.description else None,
-        "changeNoteFile": str(plan.change_note),
+        "descriptionFile": str(plan.description.resolve())
+        if plan.description
+        else None,
+        "changeNoteFile": str(plan.change_note.resolve()),
         "tags": plan.tags,
-        "previewFile": str(plan.preview) if plan.preview else None,
-        "galleryFiles": [str(p) for p in gallery],
+        "previewFile": str(plan.preview.resolve()) if plan.preview else None,
+        "galleryFiles": [str(p.resolve()) for p in gallery],
         "visibility": plan.visibility,
         "gameVersion": plan.game_version,
         "modVersion": plan.version,
@@ -586,9 +624,9 @@ def rewrite_local_filelist(
         },
         remove=("expectedhash", "installtime"),
     )
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
+    tmp = path.with_name(f".{path.name}.tmp")
     try:
+        tmp.write_bytes((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
         os.replace(tmp, path)
     except OSError:
         tmp.unlink(missing_ok=True)
@@ -617,23 +655,35 @@ def move_to_done(files: list[Path], folder: Path) -> list[str]:
 
 
 def game_running() -> bool:
-    """Return True when a Barotrauma.exe (or Linux/macOS Barotrauma) process is running."""
-    if os.name == "nt":
+    """Return True when Barotrauma is running or the process check fails."""
+    cmd = (
+        ["tasklist", "/FI", "IMAGENAME eq Barotrauma.exe", "/FO", "CSV", "/NH"]
+        if os.name == "nt"
+        else ["ps", "-A", "-o", "comm="]
+    )
+    try:
         out = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq Barotrauma.exe", "/FO", "CSV", "/NH"],
+            cmd,
             capture_output=True,
             text=True,
             timeout=60,
             check=False,
         )
+    except (OSError, subprocess.SubprocessError) as err:
+        print(
+            f"could not check whether Barotrauma is running: {err}",
+            file=sys.stderr,
+        )
+        return True
+    if out.returncode != 0:
+        detail = (out.stderr or out.stdout).strip() or f"exit {out.returncode}"
+        print(
+            f"could not check whether Barotrauma is running: {detail}",
+            file=sys.stderr,
+        )
+        return True
+    if os.name == "nt":
         return "barotrauma.exe" in out.stdout.lower()
-    out = subprocess.run(
-        ["ps", "-A", "-o", "comm="],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
     return any(
         Path(line.strip()).name.lower() == "barotrauma"
         for line in out.stdout.splitlines()
@@ -721,7 +771,7 @@ def retry_hint(plan: Plan, workshop_id: str) -> str:
         ("--preview", plan.preview),
     ):
         if value is not None:
-            parts.append(f'{flag} "{value}"')
+            parts.append(f'{flag} "{value.resolve()}"')
     if plan.tags:
         parts.append(f'--tags "{", ".join(plan.tags)}"')
     parts.append(f"--visibility {plan.visibility or 'public'}")
@@ -758,15 +808,37 @@ def _after_failed_create(plan: Plan, workshop_id: str, now: datetime) -> None:
             )
 
 
-def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
+def publish_one(
+    plan: Plan,
+    exe: Path,
+    now: datetime,
+    timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES,
+) -> bool:
     """Upload one ready plan and do the after-steps. Returns True only when all of it worked."""
     if plan.local is None or plan.text is None:
         raise ValueError("plan is not ready")
+    timeout_arg = f"{timeout_minutes:g}"
     live_title: str | None = None
     if not plan.new:
-        check = run_uploader(exe, ["check", "--item", str(plan.workshop_id)])
+        check = run_uploader(
+            exe,
+            [
+                "check",
+                "--item",
+                str(plan.workshop_id),
+                "--timeout-minutes",
+                timeout_arg,
+            ],
+        )
         if check.get("ok"):
-            live_title = (check.get("item") or {}).get("title")
+            item = check.get("item") or {}
+            if item.get("ownedByUser") is False:
+                print(
+                    f"  STOP: item {plan.workshop_id} belongs to another account (a fork?): "
+                    "remove steamworkshopid to publish as a new item"
+                )
+                return False
+            live_title = item.get("title")
             current = published_version(check)
             if current == plan.version:
                 print(f"  warning: the Workshop item already says modversion {current}")
@@ -781,17 +853,22 @@ def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
                 f"  STOP: cannot read item {plan.workshop_id}: {check.get('error', check)}"
             )
             return False
-    with tempfile.TemporaryDirectory(prefix="baro-publish-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="baro-publish-", ignore_cleanup_errors=True
+    ) as tmp:
         try:
             gallery = screens.prepare(plan.gallery, Path(tmp) / "gallery")
-        except screens.PrepareError as err:
+        except (screens.PrepareError, OSError) as err:
             print(f"  STOP: {err}")
             return False
         job_path = Path(tmp) / "job.json"
         job_path.write_text(
             json.dumps(build_job(plan, gallery), indent=2), encoding="utf-8"
         )
-        result = run_uploader(exe, ["publish", "--job", str(job_path)])
+        result = run_uploader(
+            exe,
+            ["publish", "--job", str(job_path), "--timeout-minutes", timeout_arg],
+        )
     workshop_id = str(result.get("workshopId") or plan.workshop_id or "")
     if not result.get("ok"):
         print(f"  FAILED: {result.get('result') or result.get('error') or result}")
@@ -847,22 +924,43 @@ def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
     return ok
 
 
-def check_steam(plans: list[Plan], exe: Path) -> int:
+def check_steam(
+    plans: list[Plan],
+    exe: Path,
+    timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES,
+) -> int:
     """Print each update's current Workshop state (read-only). Returns the exit code."""
+    timeout_arg = f"{timeout_minutes:g}"
     code = 0
     targets = [p for p in plans if p.workshop_id]
     if not targets:
-        result = run_uploader(exe, ["check"])
+        result = run_uploader(exe, ["check", "--timeout-minutes", timeout_arg])
         print(json.dumps(result))
         return 0 if result.get("ok") else 1
     for plan in targets:
-        result = run_uploader(exe, ["check", "--item", str(plan.workshop_id)])
+        result = run_uploader(
+            exe,
+            [
+                "check",
+                "--item",
+                str(plan.workshop_id),
+                "--timeout-minutes",
+                timeout_arg,
+            ],
+        )
         head = plan.text.prefix if plan.text else plan.selector
         if not result.get("ok"):
             print(f"== {head}: check failed: {result.get('error', result)}")
             code = 1
             continue
         item = result.get("item") or {}
+        if item.get("ownedByUser") is False:
+            print(
+                f"== {head}: STOP: item {plan.workshop_id} belongs to another account (a fork?): "
+                "remove steamworkshopid to publish as a new item"
+            )
+            code = 1
+            continue
         current = published_version(result)
         print(f"== {head}: item {plan.workshop_id} '{item.get('title')}'")
         print(
@@ -889,6 +987,8 @@ def stop_repeats(plans: list[Plan]) -> None:
             keys.append(("local", plan.local.folder.resolve()))
         if plan.text is not None:
             keys.append(("text", plan.text.folder.resolve(), plan.text.prefix))
+        if plan.workshop_id is not None:
+            keys.append(("id", plan.workshop_id))
         for key in keys:
             if key in seen:
                 plan.problems.append(
@@ -944,13 +1044,21 @@ def main(argv: list[str] | None = None) -> int:
         default=UPLOADER,
         help=f"uploader exe (default: {UPLOADER})",
     )
+    parser.add_argument(
+        "--timeout-minutes",
+        type=float,
+        default=DEFAULT_TIMEOUT_MINUTES,
+        help=f"minutes to wait for each Steam call (default: {DEFAULT_TIMEOUT_MINUTES:g})",
+    )
     args = parser.parse_args(argv)
+    if not math.isfinite(args.timeout_minutes) or args.timeout_minutes <= 0:
+        parser.error("--timeout-minutes must be a positive number")
     ov = Overrides(
-        args.description,
-        args.change_note,
-        args.preview,
+        args.description.resolve() if args.description is not None else None,
+        args.change_note.resolve() if args.change_note is not None else None,
+        args.preview.resolve() if args.preview is not None else None,
         args.tags,
-        args.mod_dir,
+        args.mod_dir.resolve() if args.mod_dir is not None else None,
         args.visibility,
     )
     if len({s.strip().casefold() for s in args.selectors}) != len(args.selectors):
@@ -981,7 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        return check_steam(plans, args.uploader)
+        return check_steam(plans, args.uploader, timeout_minutes=args.timeout_minutes)
     if not args.yes:
         ready = sum(p.ok for p in plans)
         print(
@@ -993,11 +1101,20 @@ def main(argv: list[str] | None = None) -> int:
         if not plan.ok:
             continue
         print(f"\n== publishing {plan.text.prefix if plan.text else plan.selector}")
-        if game_running():
-            print("  STOP: Barotrauma is running: close the game before publishing")
-            code = 1
-            continue
-        if not publish_one(plan, args.uploader, datetime.now().astimezone()):
+        try:
+            if game_running():
+                print("  STOP: Barotrauma is running: close the game before publishing")
+                code = 1
+                continue
+            if not publish_one(
+                plan,
+                args.uploader,
+                datetime.now().astimezone(),
+                timeout_minutes=args.timeout_minutes,
+            ):
+                code = 1
+        except Exception as err:  # noqa: BLE001
+            print(f"  FAILED: unexpected error: {err}")
             code = 1
     return code
 

@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import builtins
-from datetime import datetime
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
-from conftest import PUBLISH_SCRIPTS
 import layout
 import pytest
 import screens
+from conftest import PUBLISH_SCRIPTS
 from workshopfixtures import Desk
 
 JPG = b"\xff\xd8\xff\xe0" + b"j" * 32
@@ -181,3 +181,98 @@ def test_scripts_run_alone(tmp_path: Path) -> None:
             check=False,
         )
         assert result.returncode == 0, result.stderr
+
+
+def test_list_labels_new_and_published_and_mod_filter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk = Desk(tmp_path / "desk")
+    desk.draft("14 Suits", "14 Suits - change note 1.0.1.txt")
+    desk.draft("18 Empty", "18 Empty - change note.txt")
+    shots = desk.shots / "14 Suits"
+    shots.mkdir()
+    (shots / "old.jpg").write_bytes(JPG + b"1")
+    (shots / "new.png").write_bytes(b"\x89PNG\r\n\x1a\n2")
+    screens.record_published(shots, "42", [shots / "old.jpg"], datetime(2026, 12, 15))
+    assert screens.main(["--config", str(desk.config_path), "list"]) == 0
+    out = capsys.readouterr().out
+    assert "14 Suits: 2 image(s), 1 not yet on the Workshop" in out
+    assert "old.jpg" in out and "published" in out
+    assert "new.png" in out and "new" in out
+    assert "18 Empty" not in out
+    assert screens.main(["--config", str(desk.config_path), "list", "--mod", "18"]) == 0
+    assert "18 Empty: 0 image(s), 0 not yet on the Workshop" in capsys.readouterr().out
+
+
+def test_pull_since_and_no_screenshots_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk = Desk(tmp_path / "desk")
+    desk.draft("14 Suits", "14 Suits - change note.txt")
+    _steam_folder(
+        tmp_path / "steam",
+        "111",
+        ["20221201120000_1.jpg", "20221201120500_1.jpg"],
+        1_000,
+    )
+    monkeypatch.setattr(screens, "steam_root_from_registry", lambda: tmp_path / "steam")
+    assert (
+        screens.main(
+            [
+                "--config",
+                str(desk.config_path),
+                "pull",
+                "--mod",
+                "14",
+                "--since",
+                "2022-12-01 12:03",
+            ]
+        )
+        == 0
+    )
+    assert [p.name for p in (desk.shots / "14 Suits").iterdir()] == [
+        "20221201-120500.jpg"
+    ]
+    capsys.readouterr()
+    assert (
+        screens.main(
+            [
+                "--config",
+                str(desk.config_path),
+                "pull",
+                "--mod",
+                "14",
+                "--since",
+                "2029-01-01 00:00",
+            ]
+        )
+        == 1
+    )
+    assert "no screenshots to copy" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        screens.main(
+            [
+                "--config",
+                str(desk.config_path),
+                "pull",
+                "--mod",
+                "14",
+                "--since",
+                "not-a-date",
+            ]
+        )
+
+
+def test_steam_shots_mtime_fallback_and_png_copy(tmp_path: Path) -> None:
+    folder = tmp_path / "shots"
+    folder.mkdir()
+    custom = folder / "custom.png"
+    custom.write_bytes(b"\x89PNG\r\n\x1a\np")
+    when = datetime(2025, 6, 7, 8, 9, 10)
+    os.utime(custom, (when.timestamp(), when.timestamp()))
+    shots = screens.steam_shots(folder)
+    assert len(shots) == 1
+    assert shots[0].taken == when and shots[0].index == 0
+    dest = tmp_path / "dest"
+    screens.copy_shots(shots, dest)
+    assert [p.name for p in dest.iterdir()] == ["20250607-080910.png"]

@@ -6,16 +6,16 @@ described in ../SKILL.md. Nothing here writes a file; publish.py and screens.py 
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import difflib
 import html
 import json
 import os
-from pathlib import Path
 import re
 import sys
-from typing import TypedDict
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TypedDict
 
 CONFIG_KEYS = ("gameDir", "localMods", "textRoot", "previewRoot", "screenshotRoot")
 DRAFT_KINDS = ("description", "change note")
@@ -29,7 +29,7 @@ _DRAFT = re.compile(
     re.IGNORECASE,
 )
 _REST_VERSION = re.compile(rf"^ (?P<version>{VERSION})(?: \((?P<tags>[^()]*)\))?$")
-_REST_TAGS = re.compile(r"^(?P<label>[^()]*?) ?\((?P<tags>[^()]*)\)$")
+_REST_TAGS = re.compile(r"^[^()]*\((?P<tags>[^()]*)\)$")
 
 
 class Config(TypedDict):
@@ -102,17 +102,6 @@ class Draft:
     kind: str
     version: str | None
     tags: str | None
-    plain: bool
-    label: str = ""
-
-    @property
-    def variant(self) -> bool:
-        """True for an extra variant such as `description, 30 modules (Outpost, QOL)`."""
-        return (
-            not self.plain
-            and self.version is None
-            and (self.tags is None or bool(self.label))
-        )
 
 
 def parse_draft(path: Path) -> Draft | None:
@@ -122,16 +111,12 @@ def parse_draft(path: Path) -> Draft | None:
         return None
     rest = m.group("rest")
     version = tags = None
-    label = ""
-    plain = rest == ""
     vm = _REST_VERSION.match(rest)
     tm = _REST_TAGS.match(rest)
     if vm is not None:
         version, tags = vm.group("version"), vm.group("tags")
     elif tm is not None:
-        tags, label = tm.group("tags"), tm.group("label")
-    elif not plain:
-        label = rest
+        tags = tm.group("tags")
     return Draft(
         path=path,
         prefix=m.group("prefix"),
@@ -139,8 +124,6 @@ def parse_draft(path: Path) -> Draft | None:
         kind=m.group("kind").lower(),
         version=version,
         tags=tags,
-        plain=plain,
-        label=label,
     )
 
 
@@ -149,6 +132,11 @@ def _drafts(folder: Path) -> list[Draft]:
         return []
     found = (parse_draft(p) for p in sorted(folder.iterdir()) if p.is_file())
     return [d for d in found if d is not None]
+
+
+def folder_prefixes(folder: Path) -> set[str]:
+    """Return every lettered package prefix found in `folder` or its `done/` subfolder."""
+    return {d.prefix for d in _drafts(folder) + _drafts(folder / "done") if d.letter}
 
 
 @dataclass

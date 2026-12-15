@@ -62,9 +62,16 @@ try {
     }
     New-Item -ItemType Directory -Path $Destination -Force -ErrorAction Stop | Out-Null
     foreach ($source in $sources) {
-        $target = Join-Path $Destination $source.Name
+        $target = Join-Path -Path $Destination -ChildPath $source.Name
         if ((Test-Path -LiteralPath $target) -and -not $Force) {
-            Write-Output "kept $target (pass -Force to replace it)"
+            $sourceHash = (Get-FileHash -LiteralPath $source.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+            $targetHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($targetHash -ne $sourceHash) {
+                Write-Warning "$target differs from Steamworks.NET $version (pass -Force to replace it)"
+            }
+            else {
+                Write-Output "kept $target (matches Steamworks.NET $version)"
+            }
             continue
         }
         if ($PSCmdlet.ShouldProcess($target, "Copy $($source.Name)")) {
