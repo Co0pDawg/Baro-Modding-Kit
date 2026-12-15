@@ -883,7 +883,9 @@ def check_collection(
     if item.get("error"):
         return title, f"Steam reports an error for it ({item['error']})", None
     if "isCollection" not in item:
-        return title, None, STALE_UPLOADER
+        # A build with "items" but no "isCollection" also lacks the uploader's own
+        # collection guard, so block the add rather than risk adding to a mod.
+        return title, STALE_UPLOADER, None
     if item.get("isCollection") is not True:
         return (
             title,
@@ -911,9 +913,12 @@ def add_to_collection(
         )
         return
     if plan.collection_problem is not None:
-        print(
-            f"  collection: FAILED ({plan.collection_problem}); fix collectionId, then {retry}"
+        fix = (
+            "rebuild"
+            if plan.collection_problem == STALE_UPLOADER
+            else "fix collectionId"
         )
+        print(f"  collection: FAILED ({plan.collection_problem}); {fix}, then {retry}")
         return
     unchecked = (
         f"could not check the collection ({plan.collection_unchecked}); "

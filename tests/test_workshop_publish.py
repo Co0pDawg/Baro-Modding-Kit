@@ -1956,10 +1956,10 @@ def _raise_os_error(exe: Path, args: list[str]) -> dict[str, Any]:
         (
             {"ok": True, "item": {"id": 3853003996, "title": "Mods"}, "items": []},
             (
-                "will add to 3853003996 'Mods'; could not check the collection "
-                "(the uploader build is older than the scripts: rebuild it with dotnet build"
+                "will NOT add to 3853003996: "
+                "the uploader build is older than the scripts: rebuild it with dotnet build"
             ),
-            True,
+            False,
         ),
         (
             {"ok": False, "error": "Item 3853003996: k_EResultFileNotFound."},
@@ -2021,6 +2021,9 @@ def test_main_collection_read_blocks_only_config_problems(
         assert "fix collectionId" not in out
         assert "collection: FAILED (could not check the collection (" in out
         assert f"); Item 3853003996: k_EResultTimeout.); {retry}" in out
+    elif "older than the scripts" in plan_line:
+        assert f"); rebuild, then {retry}" in out
+        assert "fix collectionId" not in out
     else:
         assert f"); fix collectionId, then {retry}" in out
     assert f"published: {publish.ITEM_URL.format('42')}" in out
