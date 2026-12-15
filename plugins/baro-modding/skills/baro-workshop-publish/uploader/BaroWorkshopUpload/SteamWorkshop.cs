@@ -159,6 +159,11 @@ internal sealed class SteamWorkshop : IWorkshopClient
         while (result is null)
         {
             SteamAPI.RunCallbacks();
+            if (result is not null)
+            {
+                break;
+            }
+
             if (clock.Elapsed > timeout)
             {
                 throw new TimeoutException($"{name} did not finish within {timeout.TotalMinutes:0.#} minutes.");
@@ -232,24 +237,4 @@ internal sealed class SteamUpdate(UGCUpdateHandle_t handle, TimeSpan timeout) : 
         "unlisted" => ERemoteStoragePublishedFileVisibility.k_ERemoteStoragePublishedFileVisibilityUnlisted,
         _ => throw new ArgumentOutOfRangeException(nameof(name), name, "Unknown visibility."),
     };
-}
-
-/// <summary>What check --item prints about a Workshop item.</summary>
-internal sealed class ItemInfo
-{
-    public required ulong Id { get; init; }
-
-    public required string Title { get; init; }
-
-    public required IReadOnlyList<string> Tags { get; init; }
-
-    public required string Visibility { get; init; }
-
-    public required DateTimeOffset TimeUpdated { get; init; }
-
-    public required uint AdditionalPreviews { get; init; }
-
-    public required string Metadata { get; init; }
-
-    public required bool OwnedByUser { get; init; }
 }

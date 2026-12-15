@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace BaroWorkshopUpload.Core;
 
 /// <summary>The Steam side of a publish: create an item and start an update. The exe implements it with Steamworks.NET.</summary>
@@ -86,12 +88,12 @@ public static class Publisher
         string? staging = null;
         try
         {
-            // Steps 1-2: a staged copy without dot-files, with only filelist.xml rewritten.
+            // Stage a copy without dot-files or *.tmp files, with only filelist.xml rewritten.
             staging = Staging.Create(job.LocalModDir, stagingParent, job.Title, job.ModVersion, job.GameVersion);
             using IWorkshopClient client = connect();
             if (workshopId is null)
             {
-                // Step 3: create the item, then record its id in the LOCAL filelist at once, before the
+                // Create the item, then record its id in the LOCAL filelist at once, before the
                 // content upload, so a failed upload is retried as an update and never makes a second item.
                 (ulong newId, bool needs) = client.CreateItem();
                 workshopId = newId;
@@ -114,7 +116,7 @@ public static class Publisher
                 FilelistEditor.EditFile(Path.Combine(staging, FilelistEditor.FileName), xml => FilelistEditor.SetWorkshopId(xml, newId));
             }
 
-            // Step 4: the fields the game's UgcEditor sets (PublishTab.cs:333-346, UgcEditor.cs:182-240).
+            // Set the fields the game's UgcEditor sets (PublishTab.cs:333-346, UgcEditor.cs:182-240).
             IWorkshopUpdate update = client.StartUpdate(workshopId.Value);
             update.SetTitle(job.Title);
             if (job.DescriptionFile is not null)
@@ -146,22 +148,22 @@ public static class Publisher
                 update.AddGalleryImage(Path.GetFullPath(image));
             }
 
-            // Step 5: submit with the change note.
+            // Submit with the change note.
             SubmitOutcome submitted = update.Submit(PublishJob.ReadText(job.ChangeNoteFile));
             needsLegalAgreement |= submitted.NeedsLegalAgreement;
             log.WriteLine(submitted.Ok ? $"published item {workshopId}" : $"SubmitItemUpdate failed: {submitted.Result}");
             return new PublishOutcome(submitted.Ok, Id(workshopId.Value), created, needsLegalAgreement, submitted.Result, null);
         }
-        catch (Exception ex) when (ex is WorkshopException or TimeoutException or IOException or UnauthorizedAccessException or FormatException)
+        catch (Exception ex) when (ex is WorkshopException or TimeoutException or IOException or UnauthorizedAccessException or FormatException or DecoderFallbackException)
         {
             log.WriteLine($"error: {ex.Message}");
             return new PublishOutcome(false, workshopId is ulong id ? Id(id) : null, created, needsLegalAgreement, (ex as WorkshopException)?.Result, ex.Message);
         }
         finally
         {
-            if (staging is not null && Directory.Exists(staging))
+            if (staging is not null)
             {
-                Directory.Delete(staging, recursive: true);
+                Staging.TryDelete(staging, log);
             }
         }
     }

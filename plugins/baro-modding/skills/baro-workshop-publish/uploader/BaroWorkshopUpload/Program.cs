@@ -12,54 +12,18 @@ namespace BaroWorkshopUpload;
 /// </summary>
 internal static class Program
 {
-    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
-
-    public static int Main(string[] args)
+    public static int Main(string[] args) => CommandLine.Parse(args) switch
     {
-        Dictionary<string, string> options = [];
-        for (int i = 1; i + 1 < args.Length; i += 2)
-        {
-            options[args[i]] = args[i + 1];
-        }
-
-        bool pairs = args.Length > 0 && (args.Length - 1) % 2 == 0;
-        TimeSpan timeout = TimeSpan.FromMinutes(15);
-        if (options.TryGetValue("--timeout-minutes", out string? minutes))
-        {
-            if (!double.TryParse(minutes, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || value <= 0)
-            {
-                return Usage("--timeout-minutes needs a positive number");
-            }
-
-            timeout = TimeSpan.FromMinutes(value);
-        }
-
-        switch (pairs ? args[0] : "")
-        {
-            case "check" when options.Keys.All(k => k is "--item" or "--timeout-minutes"):
-                ulong? item = null;
-                if (options.TryGetValue("--item", out string? text))
-                {
-                    if (!ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out ulong parsed))
-                    {
-                        return Usage($"--item {text} is not a Workshop item id");
-                    }
-
-                    item = parsed;
-                }
-
-                return Check(item, timeout);
-            case "publish" when options.ContainsKey("--job") && options.Keys.All(k => k is "--job" or "--timeout-minutes"):
-                return Publish(options["--job"], timeout);
-            default:
-                return Usage("usage: BaroWorkshopUpload check [--item ID] | publish --job JOB.json [--timeout-minutes N]");
-        }
-    }
+        CheckCommand check => Check(check.ItemId, check.Timeout),
+        PublishCommand publish => Publish(publish.JobPath, publish.Timeout),
+        UsageErrorCommand error => Usage(error.Message),
+        _ => Usage("unknown command"),
+    };
 
     private static int Usage(string message)
     {
         Console.Error.WriteLine(message);
-        WriteResult(new { ok = false, error = message });
+        Console.Out.WriteLine(ResultJson.Serialize(new ErrorOutcome(false, message)));
         return 2;
     }
 
@@ -76,13 +40,13 @@ internal static class Program
                 Console.Error.WriteLine($"item {info.Id}: '{info.Title}', tags [{string.Join(", ", info.Tags)}], {info.Visibility}, updated {info.TimeUpdated:u}, {info.AdditionalPreviews} additional preview(s), metadata '{info.Metadata}'");
             }
 
-            WriteResult(new { ok = true, steamId = user.ToString(CultureInfo.InvariantCulture), item = info });
+            Console.Out.WriteLine(ResultJson.Serialize(new CheckOutcome(true, user.ToString(CultureInfo.InvariantCulture), info)));
             return 0;
         }
         catch (Exception ex) when (IsExpected(ex))
         {
             Console.Error.WriteLine($"error: {ex.Message}");
-            WriteResult(new { ok = false, error = ex.Message });
+            Console.Out.WriteLine(ResultJson.Serialize(new ErrorOutcome(false, ex.Message)));
             return 1;
         }
     }
@@ -108,13 +72,13 @@ internal static class Program
         try
         {
             PublishOutcome outcome = Publisher.Run(job, () => SteamWorkshop.Start(timeout), Path.GetTempPath(), Console.Error);
-            WriteResult(outcome);
+            Console.Out.WriteLine(ResultJson.Serialize(outcome));
             return outcome.Ok ? 0 : 1;
         }
         catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
         {
             Console.Error.WriteLine($"error: {ex.Message}");
-            WriteResult(new { ok = false, error = ex.Message });
+            Console.Out.WriteLine(ResultJson.Serialize(new ErrorOutcome(false, ex.Message)));
             return 1;
         }
     }
@@ -122,6 +86,4 @@ internal static class Program
     private static bool IsExpected(Exception ex)
         => ex is WorkshopException or TimeoutException or IOException or UnauthorizedAccessException
             or FormatException or DllNotFoundException or BadImageFormatException;
-
-    private static void WriteResult(object result) => Console.Out.WriteLine(JsonSerializer.Serialize(result, JsonOptions));
 }

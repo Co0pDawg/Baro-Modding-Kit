@@ -11,18 +11,14 @@ public sealed class StagingTests : IDisposable
 
     private readonly string root = Path.Combine(Path.GetTempPath(), "baro-staging-test-" + Guid.NewGuid().ToString("N"));
 
-    public void Dispose()
-    {
-        if (Directory.Exists(root))
-        {
-            Directory.Delete(root, recursive: true);
-        }
-    }
+    public void Dispose() => Staging.TryDelete(root);
 
     [Fact]
-    public void Create_ModWithDotEntries_SkipsThemAndKeepsOtherFilesByteForByte()
+    public void Create_ModWithDotAndTmpEntries_SkipsThemAndKeepsOtherFilesByteForByte()
     {
         string mod = MakeMod();
+        File.WriteAllText(Path.Combine(mod, "filelist.xml.tmp"), "leftover");
+        File.WriteAllText(Path.Combine(mod, "Items", "scratch.TMP"), "leftover");
 
         string staged = Staging.Create(mod, root, "Mod", "1.0.1", "1.15.38.1");
 
@@ -54,6 +50,20 @@ public sealed class StagingTests : IDisposable
         File.WriteAllText(Path.Combine(mod, "FileList.xml"), "<contentpackage name=\"Mod\" />");
 
         Assert.Throws<FileNotFoundException>(() => Staging.Create(mod, root, "Mod", "1.0.0", "1.15.38.1"));
+    }
+
+    [Fact]
+    public void Create_MalformedFilelist_CleansPartialStagingFolder()
+    {
+        string mod = Path.Combine(root, "broken");
+        Directory.CreateDirectory(Path.Combine(mod, "Items"));
+        File.WriteAllText(Path.Combine(mod, "filelist.xml"), "<!-- no root -->");
+        File.WriteAllText(Path.Combine(mod, "Items", "a.xml"), OtherXml);
+        File.SetAttributes(Path.Combine(mod, "Items", "a.xml"), FileAttributes.ReadOnly);
+
+        Assert.Throws<FormatException>(() => Staging.Create(mod, root, "Mod", "1.0.0", "1.15.38.1"));
+
+        Assert.Empty(Directory.GetDirectories(root, "WorkshopStaging-*"));
     }
 
     private string MakeMod()

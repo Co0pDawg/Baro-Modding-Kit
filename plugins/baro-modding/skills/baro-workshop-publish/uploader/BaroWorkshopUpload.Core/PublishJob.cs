@@ -24,6 +24,8 @@ public sealed class PublishJob
 
     public static readonly IReadOnlyList<string> Visibilities = ["public", "friends", "private", "unlisted"];
 
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -133,8 +135,14 @@ public sealed class PublishJob
         return errors;
     }
 
-    /// <summary>Reads a text file as Steam receives it: UTF-8, BOM dropped, line endings kept.</summary>
-    public static string ReadText(string path) => File.ReadAllText(path, Encoding.UTF8);
+    /// <summary>Reads a text file as Steam receives it: strict UTF-8, BOM dropped, line endings kept.</summary>
+    public static string ReadText(string path)
+    {
+        byte[] data = File.ReadAllBytes(path);
+        byte[] preamble = Encoding.UTF8.GetPreamble();
+        int offset = data.AsSpan().StartsWith(preamble) ? preamble.Length : 0;
+        return StrictUtf8.GetString(data, offset, data.Length - offset);
+    }
 
     private static void CheckText(string path, string field, int maxBytes, List<string> errors)
     {
@@ -144,7 +152,17 @@ public sealed class PublishJob
             return;
         }
 
-        string text = ReadText(path);
+        string text;
+        try
+        {
+            text = ReadText(path);
+        }
+        catch (DecoderFallbackException)
+        {
+            errors.Add($"{field} {path} is not UTF-8 (save it as UTF-8)");
+            return;
+        }
+
         int bytes = Encoding.UTF8.GetByteCount(text);
         if (string.IsNullOrWhiteSpace(text))
         {

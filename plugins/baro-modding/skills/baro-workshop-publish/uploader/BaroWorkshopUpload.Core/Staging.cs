@@ -8,8 +8,8 @@ public static class Staging
 {
     /// <summary>
     /// Copies <paramref name="source"/> into the empty or missing folder <paramref name="destination"/>,
-    /// skipping every file and folder whose name starts with '.', as the game does. Files are copied
-    /// byte for byte: unlike the game, no XML is re-saved, except filelist.xml by <see cref="Create"/>.
+    /// skipping every file and folder whose name starts with '.' (as the game does) and any *.tmp file.
+    /// Files are copied byte for byte: unlike the game, no XML is re-saved, except filelist.xml by <see cref="Create"/>.
     /// </summary>
     public static void CopyTree(string source, string destination)
     {
@@ -17,7 +17,7 @@ public static class Staging
         foreach (string file in Directory.GetFiles(source))
         {
             string name = Path.GetFileName(file);
-            if (name.StartsWith('.'))
+            if (name.StartsWith('.') || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -49,11 +49,70 @@ public static class Staging
         }
 
         string staging = Path.Combine(parent, "WorkshopStaging-" + Guid.NewGuid().ToString("N"));
-        CopyTree(localModDir, staging);
-        FilelistEditor.EditFile(
-            Path.Combine(staging, FilelistEditor.FileName),
-            xml => FilelistEditor.RewriteStaged(xml, title, modVersion, gameVersion));
-        return staging;
+        bool completed = false;
+        try
+        {
+            CopyTree(localModDir, staging);
+            FilelistEditor.EditFile(
+                Path.Combine(staging, FilelistEditor.FileName),
+                xml => FilelistEditor.RewriteStaged(xml, title, modVersion, gameVersion));
+            completed = true;
+            return staging;
+        }
+        finally
+        {
+            if (!completed)
+            {
+                TryDelete(staging);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Clears read-only attributes under <paramref name="path"/> and deletes it.
+    /// Never throws on <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/>;
+    /// logs where the staging folder was left when <paramref name="log"/> is provided.
+    /// </summary>
+    public static void TryDelete(string path, TextWriter? log = null)
+    {
+        if (!Directory.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            ClearReadOnly(path);
+            Directory.Delete(path, recursive: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log?.WriteLine($"staging left at {path}: {ex.Message}");
+        }
+    }
+
+    private static void ClearReadOnly(string root)
+    {
+        foreach (string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+        {
+            ClearReadOnlyAttribute(file);
+        }
+
+        foreach (string dir in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories))
+        {
+            ClearReadOnlyAttribute(dir);
+        }
+
+        ClearReadOnlyAttribute(root);
+    }
+
+    private static void ClearReadOnlyAttribute(string path)
+    {
+        FileAttributes attrs = File.GetAttributes(path);
+        if ((attrs & FileAttributes.ReadOnly) != 0)
+        {
+            File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+        }
     }
 
     /// <summary>True when the folder holds a file named exactly filelist.xml (ContentPackage.cs:566 rejects other casing).</summary>

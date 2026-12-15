@@ -73,10 +73,10 @@ public static partial class FilelistEditor
     }
 
     /// <summary>
-    /// The staged copy's root, as the game's CreatePublishStagingCopy leaves it (Workshop.cs:176-206,
-    /// ModProject.ToXDocument): name = title, modversion, gameversion = the installed game's version.
-    /// expectedhash is dropped (an empty hash skips the load check; a wrong one is fatal,
-    /// ContentPackage.cs:518-536) and so is installtime. corepackage and steamworkshopid stay.
+    /// Sets name = title, modversion, and gameversion = the installed game's version on the staged
+    /// copy's root, and drops installtime and expectedhash (unlike the game's CreatePublishStagingCopy,
+    /// which writes a computed hash; an empty hash skips the load check while a wrong one is fatal,
+    /// ContentPackage.cs:518-536). corepackage and steamworkshopid stay.
     /// </summary>
     public static string RewriteStaged(string xml, string title, string modVersion, string gameVersion)
         => SetRootAttributes(
@@ -95,20 +95,48 @@ public static partial class FilelistEditor
         byte[] data = File.ReadAllBytes(path);
         byte[] preamble = Encoding.UTF8.GetPreamble();
         bool bom = data.AsSpan().StartsWith(preamble);
-        string text = Utf8NoBom.GetString(data, bom ? preamble.Length : 0, data.Length - (bom ? preamble.Length : 0));
-        byte[] body = Utf8NoBom.GetBytes(edit(text));
-        string temp = path + ".tmp";
-        using (FileStream stream = new(temp, FileMode.Create, FileAccess.Write))
+        string text;
+        try
         {
-            if (bom)
-            {
-                stream.Write(preamble);
-            }
-
-            stream.Write(body);
+            text = Utf8NoBom.GetString(data, bom ? preamble.Length : 0, data.Length - (bom ? preamble.Length : 0));
+        }
+        catch (DecoderFallbackException ex)
+        {
+            throw new FormatException($"{path} is not UTF-8", ex);
         }
 
-        File.Move(temp, path, overwrite: true);
+        byte[] body = Utf8NoBom.GetBytes(edit(text));
+        string temp = Path.Combine(Path.GetDirectoryName(path) ?? "", "." + Path.GetFileName(path) + ".tmp");
+        bool moved = false;
+        try
+        {
+            using (FileStream stream = new(temp, FileMode.Create, FileAccess.Write))
+            {
+                if (bom)
+                {
+                    stream.Write(preamble);
+                }
+
+                stream.Write(body);
+            }
+
+            File.Move(temp, path, overwrite: true);
+            moved = true;
+        }
+        finally
+        {
+            if (!moved && File.Exists(temp))
+            {
+                try
+                {
+                    File.Delete(temp);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Best-effort cleanup so the original failure is preserved.
+                }
+            }
+        }
     }
 
     private static string Escape(string value, char quote)
