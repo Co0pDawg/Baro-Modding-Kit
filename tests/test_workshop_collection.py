@@ -28,7 +28,8 @@ def _check_payload(
     items: list[dict[str, Any]],
     title: str = "Cooper's Mods",
     description: str = "Collection description.\n",
-    owned: bool = True,
+    owned: bool | None = True,
+    is_collection: bool = True,
 ) -> dict[str, Any]:
     col_item: dict[str, Any] = {
         "id": int(COLLECTION_ID),
@@ -41,8 +42,11 @@ def _check_payload(
         "ownedByUser": owned,
         "description": description,
         "children": children,
+        "isCollection": is_collection,
         "error": None,
     }
+    if owned is None:
+        del col_item["ownedByUser"]
     return {
         "ok": True,
         "steamId": "76561198000000000",
@@ -52,13 +56,17 @@ def _check_payload(
 
 
 def _mod_item(
-    wid: int, title: str, owned: bool = True, error: str | None = None
+    wid: int,
+    title: str,
+    owned: bool = True,
+    error: str | None = None,
+    visibility: str = "public",
 ) -> dict[str, Any]:
     return {
         "id": wid,
         "title": title,
         "tags": ["qol"],
-        "visibility": "public",
+        "visibility": visibility,
         "timeUpdated": "2026-12-15T00:00:00+00:00",
         "additionalPreviews": 0,
         "metadata": "",
@@ -153,8 +161,7 @@ def test_status_reports_nothing_missing_when_all_own_mods_are_in_collection(
 
     assert code == 0
     assert (
-        "Not in collection: none (all 1 own published mod(s) are in the collection)"
-        in out
+        "Not in collection: none (all 1 own public mod(s) are in the collection)" in out
     )
 
 
@@ -378,6 +385,126 @@ def test_sync_refuses_unowned_collection(
     assert code == 1
     assert calls == ["check"]
     assert "STOP: collection 3853003996 does not belong" in out
+
+
+def test_sync_stops_when_ownership_is_missing(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    desk.mod("ModA", "Mod A", "1.0.0", "101")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[str] = []
+
+    def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        return _check_payload(children=[], items=[_mod_item(101, "Mod A")], owned=None)
+
+    monkeypatch.setattr(publish, "run_uploader", fake_uploader)
+
+    code = collection.main(["sync", "--yes", "--config", str(desk.config_path)])
+
+    assert code == 1
+    assert calls == ["check"]
+    assert "STOP: collection 3853003996 does not belong" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", [["status"], ["sync", "--yes"]])
+def test_refuses_an_owned_item_that_is_not_a_collection(
+    command: list[str],
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    desk.mod("ModA", "Mod A", "1.0.0", "101")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[str] = []
+
+    def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        return _check_payload(
+            children=[],
+            items=[_mod_item(101, "Mod A")],
+            title="Assigned Suits",
+            is_collection=False,
+        )
+
+    monkeypatch.setattr(publish, "run_uploader", fake_uploader)
+
+    code = collection.main([*command, "--config", str(desk.config_path)])
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert calls == ["check"]
+    assert (
+        "item 3853003996 ('Assigned Suits') is not a Workshop collection"
+        in captured.err
+    )
+
+
+def test_sync_never_adds_the_collection_to_itself(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    desk.mod("ModA", "Mod A", "1.0.0", "101")
+    desk.mod("Odd", "Odd", "1.0.0", COLLECTION_ID)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[list[str]] = []
+
+    def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args)
+        return _check_payload(children=[101], items=[_mod_item(101, "Mod A")])
+
+    monkeypatch.setattr(publish, "run_uploader", fake_uploader)
+
+    code = collection.main(["sync", "--yes", "--config", str(desk.config_path)])
+
+    assert code == 0
+    assert len(calls) == 1
+    assert calls[0].count(COLLECTION_ID) == 1
+    assert "nothing to add" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", [["status"], ["sync", "--yes"]])
+def test_only_public_own_mods_are_candidates(
+    command: list[str],
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    desk.mod("ModA", "Mod A", "1.0.0", "101")
+    desk.mod("ModB", "Mod B", "1.0.0", "102")
+    desk.mod("ModC", "Mod C", "1.0.0", "103")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[list[str]] = []
+
+    def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args)
+        if args[0] == "check":
+            return _check_payload(
+                children=[],
+                items=[
+                    _mod_item(101, "Mod A"),
+                    _mod_item(102, "Mod B", visibility="private"),
+                    _mod_item(103, "Mod C", visibility="unlisted"),
+                ],
+            )
+        return {"ok": True, "added": ["101"], "alreadyIn": []}
+
+    monkeypatch.setattr(publish, "run_uploader", fake_uploader)
+
+    code = collection.main([*command, "--config", str(desk.config_path)])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert "101  Mod A (ModA)" in captured.out
+    assert "102  Mod B" not in captured.out
+    assert "left out 102 (Mod B): it is private; only public mods join" in captured.err
+    assert "left out 103 (Mod C): it is unlisted" in captured.err
+    if command[0] == "sync":
+        assert calls[-1][:5] == ["collection", "--id", COLLECTION_ID, "--add", "101"]
+        assert "102" not in calls[-1]
 
 
 @pytest.mark.parametrize(

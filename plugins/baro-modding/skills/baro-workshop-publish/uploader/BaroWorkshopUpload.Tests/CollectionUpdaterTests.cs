@@ -36,7 +36,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     [Fact]
     public void CheckerRun_SingleCollectionItem_ReturnsItemAndChildren()
     {
-        ItemInfo collection = MakeItem(CollectionId, "Cooper's Mods", owned: true, children: [10UL, 20UL], description: "Body");
+        ItemInfo collection = MakeItem(CollectionId, "Cooper's Mods", owned: true, children: [10UL, 20UL], description: "Body", isCollection: true);
         FakeClient fake = new(collection);
         using StringWriter log = new();
 
@@ -53,7 +53,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     [Fact]
     public void CheckerRun_MultipleItems_ReturnsEveryItemInSingleOutcome()
     {
-        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL]);
+        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL], isCollection: true);
         ItemInfo modA = MakeItem(10UL, "Mod A", owned: true);
         ItemInfo missing = MakeItem(99UL, "", owned: false, error: "k_EResultFileNotFound");
         FakeClient fake = new(collection, modA, missing);
@@ -73,7 +73,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     [Fact]
     public void CollectionRun_AddsMissingAndSkipsExisting_DoesNotStartUpdateWithoutDescription()
     {
-        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL, 20UL]);
+        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL, 20UL], isCollection: true);
         FakeClient fake = new(collection);
         using StringWriter log = new();
         CollectionCommand command = new(CollectionId, [20UL, 30UL, 40UL], null, TimeSpan.FromMinutes(1));
@@ -93,7 +93,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     {
         string descPath = Path.Combine(root, "collection.txt");
         File.WriteAllBytes(descPath, [.. Encoding.UTF8.GetPreamble(), .. Encoding.UTF8.GetBytes("Line 1\r\nLine 2\r\n")]);
-        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true);
+        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, isCollection: true);
         FakeClient fake = new(collection);
         using StringWriter log = new();
         CollectionCommand command = new(CollectionId, [], descPath, TimeSpan.FromMinutes(1));
@@ -116,7 +116,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     {
         string descPath = Path.Combine(root, "collection.txt");
         File.WriteAllText(descPath, "Updated collection description.");
-        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL]);
+        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL], isCollection: true);
         FakeClient fake = new(collection);
         using StringWriter log = new();
         CollectionCommand command = new(CollectionId, [10UL, 20UL], descPath, TimeSpan.FromMinutes(1));
@@ -138,7 +138,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     {
         string descPath = Path.Combine(root, "collection.txt");
         File.WriteAllText(descPath, "Should not be sent.");
-        ItemInfo collection = MakeItem(CollectionId, "Someone Else's", owned: false, children: []);
+        ItemInfo collection = MakeItem(CollectionId, "Someone Else's", owned: false, children: [], isCollection: true);
         FakeClient fake = new(collection);
         using StringWriter log = new();
         CollectionCommand command = new(CollectionId, [20UL], descPath, TimeSpan.FromMinutes(1));
@@ -150,6 +150,25 @@ public sealed class CollectionUpdaterTests : IDisposable
         Assert.Empty(outcome.AlreadyIn);
         Assert.False(outcome.DescriptionUpdated);
         Assert.Contains("does not belong to the logged-in Steam account", outcome.Error, StringComparison.Ordinal);
+        Assert.Equal([$"QueryItems {CollectionId}"], fake.Calls);
+    }
+
+    [Fact]
+    public void CollectionRun_OwnedItemThatIsNotACollection_RefusesWithoutModifyingSteam()
+    {
+        string descPath = Path.Combine(root, "collection.txt");
+        File.WriteAllText(descPath, "Should not be sent.");
+        ItemInfo mod = MakeItem(CollectionId, "Assigned Suits", owned: true, children: [10UL]);
+        FakeClient fake = new(mod);
+        using StringWriter log = new();
+        CollectionCommand command = new(CollectionId, [20UL], descPath, TimeSpan.FromMinutes(1));
+
+        CollectionOutcome outcome = CollectionUpdater.Run(command, () => fake, log);
+
+        Assert.False(outcome.Ok);
+        Assert.Empty(outcome.Added);
+        Assert.False(outcome.DescriptionUpdated);
+        Assert.Contains("('Assigned Suits') is not a Workshop collection", outcome.Error, StringComparison.Ordinal);
         Assert.Equal([$"QueryItems {CollectionId}"], fake.Calls);
     }
 
@@ -203,7 +222,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     {
         string descPath = Path.Combine(root, "exact.txt");
         File.WriteAllText(descPath, new string('x', PublishJob.MaxDescriptionBytes - 2) + Crlf);
-        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true);
+        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, isCollection: true);
         FakeClient fake = new(collection);
         using StringWriter log = new();
         CollectionCommand command = new(CollectionId, [], descPath, TimeSpan.FromMinutes(1));
@@ -276,7 +295,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     [Fact]
     public void CollectionRun_AddDependencyFailsMidway_PreservesAddedAndReportsError()
     {
-        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL]);
+        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL], isCollection: true);
         FakeClient fake = new(collection)
         {
             FailAddFor = 30UL,
@@ -298,7 +317,7 @@ public sealed class CollectionUpdaterTests : IDisposable
     {
         string descPath = Path.Combine(root, "desc.txt");
         File.WriteAllText(descPath, "New text.");
-        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true);
+        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, isCollection: true);
         FakeClient fake = new(collection)
         {
             SubmitResult = new SubmitOutcome(false, "k_EResultTimeout", false),
@@ -320,7 +339,8 @@ public sealed class CollectionUpdaterTests : IDisposable
         bool owned,
         IReadOnlyList<ulong>? children = null,
         string description = "",
-        string? error = null)
+        string? error = null,
+        bool isCollection = false)
         => new()
         {
             Id = id,
@@ -333,6 +353,7 @@ public sealed class CollectionUpdaterTests : IDisposable
             OwnedByUser = owned,
             Description = description,
             Children = children ?? [],
+            IsCollection = isCollection,
             Error = error,
         };
 

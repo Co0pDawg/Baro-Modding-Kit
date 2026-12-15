@@ -26,6 +26,9 @@ public sealed class ItemInfo
 
     public IReadOnlyList<ulong> Children { get; init; } = [];
 
+    /// <summary>True when the item's file type is a Workshop collection, not a mod.</summary>
+    public bool IsCollection { get; init; }
+
     public string? Error { get; init; }
 }
 

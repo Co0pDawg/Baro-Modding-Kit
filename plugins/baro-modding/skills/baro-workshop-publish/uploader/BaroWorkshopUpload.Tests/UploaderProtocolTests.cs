@@ -136,6 +136,7 @@ public class UploaderProtocolTests
             OwnedByUser = false,
             Description = "Collection description",
             Children = [101UL, 202UL],
+            IsCollection = true,
         };
 
         string json = ResultJson.Serialize(new CheckOutcome(true, "76561198000000000", item));
@@ -156,6 +157,7 @@ public class UploaderProtocolTests
         Assert.Equal("Collection description", itemEl.GetProperty("description").GetString());
         Assert.Equal(101UL, itemEl.GetProperty("children")[0].GetUInt64());
         Assert.Equal(202UL, itemEl.GetProperty("children")[1].GetUInt64());
+        Assert.True(itemEl.GetProperty("isCollection").GetBoolean());
         Assert.Equal(1, itemsEl.GetArrayLength());
         Assert.Equal(99UL, itemsEl[0].GetProperty("id").GetUInt64());
     }

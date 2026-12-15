@@ -1659,9 +1659,9 @@ def test_publish_one_collection_failure_is_reported_and_does_not_fail_publish(
     )
     out = capsys.readouterr().out
     assert (
-        "UPLOADED item 42, but adding to collection 3853003996 failed: AddDependency failed: k_EResultFail"
-        in out
-    )
+        "collection: FAILED (AddDependency failed: k_EResultFail); "
+        "run collection.py sync --yes to add it"
+    ) in out
     assert f"published: {publish.ITEM_URL.format('42')}" in out
 
 
@@ -1702,7 +1702,7 @@ def test_pending_first_upload_retry_adds_to_collection(
         datetime(2026, 12, 15),
         pending=True,
     )
-    plan = _plan(desk, "14")
+    plan = _plan(desk, "14", publish.Overrides(visibility="public"))
     assert plan.pending
     assert "  collection:   will add to 3853003996" in publish.format_plan(plan)
     calls: list[list[str]] = []
@@ -1719,3 +1719,90 @@ def test_pending_first_upload_retry_adds_to_collection(
     assert publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
     assert calls[-1][:5] == ["collection", "--id", "3853003996", "--add", "3855798324"]
     assert "collection: added to 3853003996" in capsys.readouterr().out
+
+
+def test_publish_one_non_public_new_item_does_not_join_collection(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    desk.set_collection("3853003996")
+    plan = _plan(desk, "18", publish.Overrides(visibility="unlisted"))
+    assert plan.ok, plan.problems
+    assert (
+        "  collection:   will NOT add to 3853003996: the item is unlisted; "
+        "collection.py sync adds it once it is public"
+    ) in publish.format_plan(plan)
+    calls: list[str] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        return {"ok": True, "workshopId": "42", "created": True}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
+    assert calls == ["publish"]
+    assert (
+        "collection: not added to 3853003996: the item is unlisted; "
+        "collection.py sync adds it once it is public"
+    ) in capsys.readouterr().out
+
+
+def _collection_check(title: str, *, is_collection: bool) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "item": {
+            "id": 3853003996,
+            "title": title,
+            "ownedByUser": True,
+            "isCollection": is_collection,
+            "error": None,
+        },
+    }
+
+
+def test_main_dry_run_shows_the_collection_title(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    desk.set_collection("3853003996")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[list[str]] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args)
+        return _collection_check("Co0p Dawg's Baro Mods", is_collection=True)
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.main(["18", "--config", str(desk.config_path)]) == 0
+    assert calls == [["check", "--item", "3853003996", "--timeout-minutes", "60"]]
+    assert (
+        "collection:   will add to 3853003996 'Co0p Dawg's Baro Mods'"
+        in capsys.readouterr().out
+    )
+
+
+def test_main_refuses_a_collection_id_that_is_not_a_collection(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    desk.set_collection("3853003996")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[str] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        if args[0] == "check":
+            return _collection_check("Assigned Suits", is_collection=False)
+        return {"ok": True, "workshopId": "42", "created": True}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.main(["18", "--yes", "--config", str(desk.config_path)]) == 0
+    out = capsys.readouterr().out
+    assert calls == ["check", "publish"]
+    problem = "'Assigned Suits' is not a Workshop collection; check collectionId"
+    assert f"collection:   will NOT add to 3853003996: {problem}" in out
+    assert (
+        f"collection: FAILED ({problem}); fix collectionId, then "
+        "run collection.py sync --yes to add it"
+    ) in out
+    assert f"published: {publish.ITEM_URL.format('42')}" in out

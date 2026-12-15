@@ -106,6 +106,8 @@ class Plan:
     visibility: str | None = None
     game_version: str = ""
     collection_id: str | None = None
+    collection_title: str | None = None
+    collection_problem: str | None = None
     pending: bool = False
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -531,11 +533,23 @@ def format_plan(plan: Plan) -> list[str]:
         lines.append(f"  gallery:      {gallery} (from {plan.gallery_dir})")
         lines.append(f"  visibility:   {plan.visibility or 'unchanged'}")
         if plan.new or plan.pending:
-            collection = (
-                f"will add to {plan.collection_id}"
-                if plan.collection_id
-                else "not configured"
-            )
+            if not plan.collection_id:
+                collection = "not configured"
+            elif plan.collection_problem is not None:
+                collection = (
+                    f"will NOT add to {plan.collection_id}: {plan.collection_problem}"
+                )
+            elif plan.visibility not in (None, "public"):
+                collection = (
+                    f"will NOT add to {plan.collection_id}: the item is {plan.visibility}; "
+                    "collection.py sync adds it once it is public"
+                )
+            elif plan.collection_title is not None:
+                collection = (
+                    f"will add to {plan.collection_id} '{plan.collection_title}'"
+                )
+            else:
+                collection = f"will add to {plan.collection_id}"
             lines.append(f"  collection:   {collection}")
     lines += [f"  warning: {w}" for w in plan.warnings]
     lines += [f"  STOP: {p}" for p in plan.problems]
@@ -822,6 +836,76 @@ def _after_failed_create(plan: Plan, workshop_id: str, now: datetime) -> None:
             )
 
 
+def check_collection(
+    exe: Path, collection_id: str, timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES
+) -> tuple[str | None, str | None]:
+    """Read the collection (read-only) and return (title, problem); problem is None when it can take items."""
+    try:
+        result = run_uploader(
+            exe,
+            [
+                "check",
+                "--item",
+                collection_id,
+                "--timeout-minutes",
+                f"{timeout_minutes:g}",
+            ],
+        )
+    except OSError as err:
+        return None, f"cannot read it: {err}"
+    item = result.get("item") if result.get("ok") else None
+    if not isinstance(item, dict):
+        return None, f"cannot read it: {result.get('error') or result}"
+    title = str(item.get("title") or "")
+    if item.get("error"):
+        return title, f"cannot read it: {item['error']}"
+    if item.get("isCollection") is not True:
+        return title, f"'{title}' is not a Workshop collection; check collectionId"
+    if item.get("ownedByUser") is not True:
+        return title, f"'{title}' does not belong to the logged-in Steam account"
+    return title, None
+
+
+def add_to_collection(
+    plan: Plan, exe: Path, workshop_id: str, visibility: str | None, timeout_arg: str
+) -> None:
+    """Add a newly published public item to the configured collection; report, never raise."""
+    retry = "run collection.py sync --yes to add it"
+    if visibility != "public":
+        print(
+            f"  collection: not added to {plan.collection_id}: the item is "
+            f"{visibility or 'of unknown visibility'}; collection.py sync adds it once it is public"
+        )
+        return
+    if plan.collection_problem is not None:
+        print(
+            f"  collection: FAILED ({plan.collection_problem}); fix collectionId, then {retry}"
+        )
+        return
+    try:
+        col = run_uploader(
+            exe,
+            [
+                "collection",
+                "--id",
+                str(plan.collection_id),
+                "--add",
+                workshop_id,
+                "--timeout-minutes",
+                timeout_arg,
+            ],
+        )
+    except OSError as err:
+        print(f"  collection: FAILED ({err}); {retry}")
+        return
+    if not col.get("ok"):
+        print(f"  collection: FAILED ({col.get('error') or col}); {retry}")
+    elif workshop_id in (col.get("alreadyIn") or []):
+        print(f"  collection: already in {plan.collection_id}")
+    else:
+        print(f"  collection: added to {plan.collection_id}")
+
+
 def publish_one(
     plan: Plan,
     exe: Path,
@@ -833,6 +917,7 @@ def publish_one(
         raise ValueError("plan is not ready")
     timeout_arg = f"{timeout_minutes:g}"
     live_title: str | None = None
+    live_visibility: str | None = None
     if not plan.new:
         check = run_uploader(
             exe,
@@ -853,6 +938,7 @@ def publish_one(
                 )
                 return False
             live_title = item.get("title")
+            live_visibility = item.get("visibility")
             current = published_version(check)
             if current == plan.version:
                 print(f"  warning: the Workshop item already says modversion {current}")
@@ -927,36 +1013,9 @@ def publish_one(
         ),
     )
     if (plan.new or plan.pending) and plan.collection_id and workshop_id:
-        try:
-            col = run_uploader(
-                exe,
-                [
-                    "collection",
-                    "--id",
-                    plan.collection_id,
-                    "--add",
-                    workshop_id,
-                    "--timeout-minutes",
-                    timeout_arg,
-                ],
-            )
-        except OSError as err:
-            print(
-                f"  UPLOADED item {workshop_id}, but adding to collection "
-                f"{plan.collection_id} failed: {err}"
-            )
-        else:
-            if col.get("ok"):
-                if workshop_id in (col.get("alreadyIn") or []):
-                    print(f"  collection: already in {plan.collection_id}")
-                else:
-                    print(f"  collection: added to {plan.collection_id}")
-            else:
-                detail = col.get("error") or col
-                print(
-                    f"  UPLOADED item {workshop_id}, but adding to collection "
-                    f"{plan.collection_id} failed: {detail}"
-                )
+        add_to_collection(
+            plan, exe, workshop_id, plan.visibility or live_visibility, timeout_arg
+        )
     print(f"  published: {ITEM_URL.format(workshop_id)}")
     if live_title is not None and live_title != plan.title:
         print(
@@ -1127,6 +1186,14 @@ def main(argv: list[str] | None = None) -> int:
         for sel in args.selectors
     ]
     stop_repeats(plans)
+    collection_id = config["collectionId"]
+    joining = [p for p in plans if p.ok and (p.new or p.pending)]
+    if collection_id and joining and not running:
+        title, problem = check_collection(
+            args.uploader, collection_id, args.timeout_minutes
+        )
+        for plan in joining:
+            plan.collection_title, plan.collection_problem = title, problem
     for plan in plans:
         print("\n".join(format_plan(plan)))
     if args.only_check_steam:

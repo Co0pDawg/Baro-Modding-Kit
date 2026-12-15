@@ -27,7 +27,8 @@ public static class Checker
                 log.WriteLine(
                     $"item {info.Id}: '{info.Title}', tags [{string.Join(", ", info.Tags)}], {info.Visibility}, " +
                     $"updated {info.TimeUpdated:u}, {info.AdditionalPreviews} additional preview(s), " +
-                    $"{info.Children.Count} child(ren), metadata '{info.Metadata}'");
+                    $"{info.Children.Count} child(ren), {(info.IsCollection ? "collection" : "not a collection")}, " +
+                    $"metadata '{info.Metadata}'");
             }
         }
 
@@ -106,6 +107,13 @@ public static class CollectionUpdater
             if (!collection.OwnedByUser)
             {
                 string error = $"collection {command.CollectionId} does not belong to the logged-in Steam account";
+                log.WriteLine($"error: {error}");
+                return new CollectionOutcome(false, added, alreadyIn, descriptionUpdated, error);
+            }
+
+            if (!collection.IsCollection)
+            {
+                string error = $"item {command.CollectionId} ('{collection.Title}') is not a Workshop collection";
                 log.WriteLine($"error: {error}");
                 return new CollectionOutcome(false, added, alreadyIn, descriptionUpdated, error);
             }

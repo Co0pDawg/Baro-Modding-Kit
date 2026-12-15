@@ -1,8 +1,8 @@
 """Inspect and sync a Steam Workshop collection with your published LocalMods.
 
-  collection.py status             List the collection's items and your own published mods not in it.
+  collection.py status             List the collection's items and your own public mods not in it.
   collection.py sync               Dry run: show what would be added and whether the description differs.
-  collection.py sync --yes         Add missing own mods to the collection.
+  collection.py sync --yes         Add missing own public mods to the collection.
   collection.py sync --description --yes
                                    Also replace the collection's description from collectionText
                                    (description-only update, no change note).
@@ -121,6 +121,11 @@ def query_collection_and_mods(
         raise CollectionError(
             f"cannot read collection {collection_id}: {collection_item['error']}"
         )
+    if collection_item.get("isCollection") is not True:
+        raise CollectionError(
+            f"item {collection_id} ('{collection_item.get('title') or ''}') is not a "
+            "Workshop collection; check collectionId"
+        )
     return collection_item, items_by_id
 
 
@@ -136,7 +141,7 @@ def own_published_mods(
     mods: Sequence[layout.LocalMod],
     items_by_id: Mapping[str, Mapping[str, Any]],
 ) -> list[layout.LocalMod]:
-    """Return LocalMods whose Steam check reports ownedByUser is True."""
+    """Return LocalMods whose Steam check reports ownedByUser is True and visibility public."""
     owned: list[layout.LocalMod] = []
     for mod in mods:
         if mod.workshop_id is None:
@@ -150,8 +155,16 @@ def own_published_mods(
                 file=sys.stderr,
             )
             continue
-        if item.get("ownedByUser") is True:
-            owned.append(mod)
+        if item.get("ownedByUser") is not True:
+            continue
+        if item.get("visibility") != "public":
+            print(
+                f"note: left out {mod.workshop_id} ({mod.name}): it is "
+                f"{item.get('visibility') or 'of unknown visibility'}; only public mods join",
+                file=sys.stderr,
+            )
+            continue
+        owned.append(mod)
     return owned
 
 
@@ -220,7 +233,7 @@ def cmd_status(
             print(f"  {mod.workshop_id}  {mod.name} ({mod.folder.name})")
     else:
         print(
-            f"Not in collection: none (all {len(own)} own published mod(s) are in the collection)"
+            f"Not in collection: none (all {len(own)} own public mod(s) are in the collection)"
         )
     return 0
 
@@ -397,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     status_parser = sub.add_parser(
         "status",
-        help="list the collection's items and own published mods not in it",
+        help="list the collection's items and own public mods not in it",
     )
     _add_shared_options(status_parser, defaults=False)
     sync_parser = sub.add_parser(

@@ -145,6 +145,7 @@ internal sealed class SteamWorkshop : IWorkshopClient
                         OwnedByUser = details.m_ulSteamIDOwner == userId,
                         Description = details.m_rgchDescription ?? "",
                         Children = children,
+                        IsCollection = details.m_eFileType == EWorkshopFileType.k_EWorkshopFileTypeCollection,
                     });
                 }
             }
