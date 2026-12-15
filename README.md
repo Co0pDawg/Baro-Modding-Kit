@@ -20,6 +20,10 @@ Not using an AI agent? The rule lists are ordinary documents, and the tools are 
 [Lua rules](plugins/baro-modding/skills/baro-lua/references/rules.md) ·
 [submarine guide](plugins/baro-modding/skills/baro-sub-edit/references/guide.md)
 
+## Guides
+
+- [Sort your mod list into separators](docs/mod-list-separators.md): a prompt that has an agent group your enabled mods under headers, using the Enhanced Mod List mod. For players too, with no modding needed.
+
 ## Install
 
 **Claude Code**, inside a session:
