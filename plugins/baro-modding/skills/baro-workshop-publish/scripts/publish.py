@@ -446,7 +446,7 @@ def format_plan(plan: Plan) -> list[str]:
             ", ".join(f"{p.name} ({p.stat().st_size} bytes)" for p in plan.gallery)
             or "none"
         )
-        lines.append(f"  gallery:      {gallery}")
+        lines.append(f"  gallery:      {gallery} (from {plan.gallery_dir})")
         lines.append(f"  visibility:   {plan.visibility or 'unchanged'}")
     lines += [f"  warning: {w}" for w in plan.warnings]
     lines += [f"  STOP: {p}" for p in plan.problems]
@@ -475,7 +475,9 @@ def build_job(
     }
 
 
-_PROLOG = re.compile(r"\A(?:\ufeff|\s|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>]*>)*", re.DOTALL)
+_PROLOG = re.compile(
+    r"\A(?:\ufeff|\s|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>]*>)*", re.DOTALL
+)
 _START_TAG = re.compile(
     r"<(?P<tag>[\w:.-]+)(?P<attrs>(?:\s+[\w:.-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))*)(?P<tail>\s*/?>)"
 )
@@ -637,6 +639,29 @@ def published_version(check: dict[str, Any]) -> str | None:
     return None
 
 
+def retry_hint(plan: Plan, workshop_id: str) -> str:
+    """Explain how to retry a new item whose content upload failed after it was created.
+
+    The id is already in filelist.xml, so a rerun is an update: it must name the new-mod files
+    and set the preview and visibility itself.
+    """
+    parts = [f"publish.py {plan.selector} --yes"]
+    for flag, value in (
+        ("--description", plan.description),
+        ("--change-note", plan.change_note),
+        ("--preview", plan.preview),
+    ):
+        if value is not None:
+            parts.append(f'{flag} "{value}"')
+    if plan.tags:
+        parts.append(f'--tags "{", ".join(plan.tags)}"')
+    parts.append(f"--visibility {plan.visibility or 'public'}")
+    return (
+        f"Item {workshop_id} was created and its id written to filelist.xml, so a rerun "
+        f"is an update. To retry: {' '.join(parts)}"
+    )
+
+
 def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
     """Upload one ready plan and do the after-steps. Returns True on success."""
     if plan.local is None or plan.text is None:
@@ -666,10 +691,7 @@ def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
     if not result.get("ok"):
         print(f"  FAILED: {result.get('result') or result.get('error') or result}")
         if result.get("created") and workshop_id:
-            print(
-                f"  The item {workshop_id} was created and its id written to filelist.xml. To retry, pass the "
-                "same files: --description, --change-note and --visibility (it is now an update)."
-            )
+            print(f"  {retry_hint(plan, workshop_id)}")
         return False
     rewrite_local_filelist(
         plan.local.folder / "filelist.xml", workshop_id, plan.version, plan.game_version
@@ -678,7 +700,7 @@ def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
     used = [p for p in (plan.description, plan.change_note) if p is not None]
     for line in move_to_done(used, plan.text.folder):
         print(f"  {line}")
-    if plan.gallery_dir is not None and (plan.gallery or plan.new):
+    if plan.gallery_dir is not None:
         screens.record_published(plan.gallery_dir, workshop_id, plan.gallery, now)
     print(f"  published: {ITEM_URL.format(workshop_id)}")
     if result.get("needsLegalAgreement"):

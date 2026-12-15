@@ -476,3 +476,27 @@ def test_dry_run_cli(
 def test_overrides_need_one_selector(desk: Desk) -> None:
     with pytest.raises(SystemExit):
         publish.main(["18", "14", "--tags", "QOL", "--config", str(desk.config_path)])
+
+
+def test_failed_first_upload_prints_a_full_retry(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    plan = _plan(desk, "18")
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: {"ok": False, "created": True, "workshopId": "42"},
+    )
+    assert not publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
+    out = capsys.readouterr().out
+    assert "Item 42 was created" in out
+    for flag in (
+        f'--description "{plan.description}"',
+        f'--change-note "{plan.change_note}"',
+        f'--preview "{plan.preview}"',
+        '--tags "gameplay mechanics, qol"',
+        "--visibility public",
+    ):
+        assert flag in out
+    assert not (desk.text / "18 Supply Lines" / "done").exists()
