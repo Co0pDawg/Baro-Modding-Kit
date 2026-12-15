@@ -23,7 +23,7 @@ Not using an AI agent? The rule lists are ordinary documents, and the tools are 
 
 ## Publishing to the Workshop
 
-`baro-workshop-publish` uploads a mod the way the game's Publish tab does, from text files you keep in one folder per mod: a description, a change note, tags in the description's file name, a preview and any screenshots you want in the Workshop gallery. Your folders go in a config file outside the repo (see [`config.example.json`](plugins/baro-modding/skills/baro-workshop-publish/config.example.json)). It prints the full plan first and uploads only when you add `--yes`. The [skill](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) explains the folder layout, the setup and exactly what an upload changes.
+`baro-workshop-publish` uploads a mod the way the game's Publish tab does, from text files you keep in one folder per mod (description, change note, tags in the description's file name), plus a previews folder and per-mod screenshot folders for the Workshop gallery. Your folders go in a config file outside the repo (see [`config.example.json`](plugins/baro-modding/skills/baro-workshop-publish/config.example.json)). It prints the full plan first and uploads only when you add `--yes`. The [skill](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) explains the folder layout, the setup and exactly what an upload changes.
 
 ## Guides
 

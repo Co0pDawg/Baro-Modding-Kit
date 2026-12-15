@@ -161,7 +161,7 @@ A campaign keeps its own copy of the sub inside the `.save` file, so updating yo
 
 ## Publishing, credit and licences
 
-The agent prepares everything for publishing, and you press Publish. Publishing is public and hard to take back.
+The agent prepares everything for publishing, and you press Publish. Publishing is public and hard to take back. To upload from the command line instead of the game's Publish tab, use the `baro-workshop-publish` skill (new items go Public by default; pass `--visibility private` for the Hidden-first flow below).
 
 - **Publish Hidden first**, test by subscribing to your own item with the local copy disabled, then switch to Public.
 - **Record the Workshop ID.** After the first publish, the game writes `steamworkshopid` into the mod's `filelist.xml`. Commit that file, or the next publish creates a new item instead of updating this one.

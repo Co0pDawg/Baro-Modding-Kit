@@ -5,7 +5,7 @@ description: Bring an old or broken Barotrauma mod up to date, or check your own
 
 # Updating a Barotrauma mod
 
-Assume the mod is broken until you have checked it. A clean error console doesn't mean it works: the game ignores attributes it doesn't know. Use the `baro-items`, `baro-lua` and `baro-bot-ai` skills for the rules on each kind of change, and `references/publishing.md` next to this file when you release.
+Assume the mod is broken until you have checked it. A clean error console doesn't mean it works: the game ignores attributes it doesn't know. Use the `baro-items`, `baro-lua` and `baro-bot-ai` skills for the rules on each kind of change, `references/publishing.md` next to this file when you release, and the `baro-workshop-publish` skill to upload from the command line (new items go Public by default; pass `--visibility private` for the Hidden-first flow).
 
 ## The tools
 
