@@ -16,7 +16,7 @@ Find the engine limit that XML can't get past first. Use Lua only for that one t
 - **Our tests passed and the game failed, again and again, because the stubs were wrong.** Make stubs behave like the engine (table below).
 - **A C# list arrives as a copy.** Changing it changes nothing in the game.
 - **Enums are numbers.** `tostring(character.TeamID)` is `"1"`, not `"Team1"`.
-- **Generic C# methods ignore their argument.** The call succeeds and does nothing.
+- **Generic C# methods lose their argument.** The call succeeds, but the method receives null.
 - **`think` runs 60 times a second, even while paused.** Spread heavy work over frames.
 - **`t[#t + 1] = x` is very slow in MoonSharp** on big lists: 40,000 appends took about 4.5 seconds against 13 ms with a counter.
 - **`return nil` in a patch replaces the game's result.** A plain `return` doesn't.
@@ -26,13 +26,13 @@ Find the engine limit that XML can't get past first. Use Lua only for that one t
 | `List<T>` or array | A new table copy on every read |
 | `HashSet`, LINQ result, other collections | A function iterator, not a table |
 | Enum | A number |
-| Generic method | A function that ignores its argument |
+| Generic method | A function that acts as if it was given null |
 | Missing member | An error, not nil |
 | Game text | Copied from the game's own text files |
 
 ## Test offline
 
-1. Copy `templates/run_tests.lua` into your mod's repo as `tests/run_tests.lua`. It has assertions and engine-like stubs, and `templates/example_mod.lua` is a small script that it tests.
+1. Copy `templates/run_tests.lua` into your mod's repo as `tests/run_tests.lua`. It has assertions and engine-like stubs. Set `MOD_FILE` near the top to your own script and replace the example tests. Until you do, it needs `templates/example_mod.lua` beside it.
 2. Copy `templates/luacheckrc.lua` to `.luacheckrc` and list the engine globals you use.
 3. Run the tests on normal Lua, then on the interpreter the game uses (Windows, PowerShell 7, LuaCs installed):
 

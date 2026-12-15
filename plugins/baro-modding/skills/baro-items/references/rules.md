@@ -7,7 +7,7 @@ Rules were confirmed by reading the source. **(seen)** means it also happened to
 ## A. Overrides and variants
 
 **A1. Check that every attribute you use exists.** **(seen)**
-Unknown attributes are skipped silently (`SerializableProperty.cs:944`), and so are unknown property names in a status effect. We found dead attributes from old game versions and a misspelled `holdtrigger` in published mods. Look the name up in the component's class: it must be a `[Serialize]` property.
+Unknown attributes are skipped silently (`SerializableProperty.cs:944`), and so are unknown property names in a status effect. We found dead attributes from old game versions and a misspelled `holdtrigger` in published mods. Look the name up in the component's class. It is real if it is a `[Serialize]` property, or if the class reads it by name (search for `GetAttribute` with that name, as with `disabledeltatime` or `slots`). A current vanilla item using it on the same element is good evidence too.
 By contrast, an unknown component element logs an error, and a bad slot name fails to load.
 
 **A2. Generate overrides; don't copy them by hand.** **(seen)**
@@ -19,7 +19,7 @@ If another mod overrides the parent, your variant inherits that (`PrefabCollecti
 
 **A4. Know how a variant merges** (`IImplementsVariants.cs:66-185`). **(seen)**
 - A child element merges with the parent's child of the same name and position, attribute by attribute. An attribute you leave out is inherited, so set unwanted ones to zero.
-- An element named in `<ClearAll>` is removed at the end, even if you define it again.
+- An element named in `<ClearAll>` has the parent's copies removed at the end, along with anything you merged into them. Redefining the element once doesn't bring it back.
 - An empty element deletes the parent's.
 - A value starting with `*` or `+` multiplies or adds to the parent's number.
 - Remember inherited names: our two-shelf locker showed the parent's name until we cleared `nameidentifier`.
@@ -39,7 +39,7 @@ A placed beacon, a worn item or a light nobody is triggering never gets there. D
 `Containable` says what fits. `RequiredItems` says what the component runs on. The drain effect says what gets used up. List every accepted item in all three. We found tanks that fit but couldn't fire, and batteries that fit and never drained.
 
 **B5. A rope pulls its user only in water while ragdolled, or toward a living, conscious target** (`Rope.cs:367`).
-XML alone can't make a grappling hook pull someone across dry land.
+On land the pull on the user is a tenth of the normal force. XML alone can't make a grappling hook pull someone across dry land.
 
 ## C. Weapons, stats and quality
 
@@ -54,12 +54,13 @@ Semi-automatic mod guns often set it from a status effect, which overwrites what
 | `StrikingPowerMultiplier`, `StrikingSpeedMultiplier` | `MeleeWeapon` |
 | Repair tool stats | `RepairTool` |
 | `RepairSpeed` | `Repairable` |
-| Explosion radius and damage | Any explosion whose source item has quality |
+| Explosion radius and damage | Explosions: the exploding item's quality plus its launcher's |
+| `Condition` | Every item (its maximum condition) |
 
-Turrets read none of them. A melee stat on a gun does nothing **(seen)**.
+Turrets don't read the firing rate or firepower stats. Because a turret is the launcher of its shells, the explosion stats on a turret do count. A melee stat on a gun does nothing **(seen)**.
 
-**C3. Know how speed changes combine** (`Character.cs:2319-2351`, `Wearable.cs:522-528`).
-For `SpeedMultiplier` effects and afflictions, only the worst penalty and the best boost count. For wearable stats, the same stat on several worn items is added up first, and that total then joins the same contest. For suits, copy vanilla's approach: `WalkingSpeed`, `SwimmingSpeed` and `PropulsionSpeed` stats with the heavy gait.
+**C3. Know how speed changes combine** (`Character.cs`: `StackSpeedMultiplier`, `OnWearablesChanged`).
+For `SpeedMultiplier` effects and afflictions, only the worst penalty and the best boost count. For wearable stats, the same stat on several worn items is added up first, and that total then joins the same contest. `PropulsionSpeed` is separate: it only scales underwater scooters and the like. For suits, copy vanilla's approach: these stats with the heavy gait.
 
 **C4. Melee and thrown handle positions aren't scaled with the item; plain `Holdable` ones are.** **(seen)**
 If you scale a melee sprite, scale its handles yourself or the weapon floats beside the hand. Sprite depth is limited to 0.001 to 0.999.
@@ -91,7 +92,7 @@ It changes only the time and the quality odds (`Fabricator.cs:770-884`). To rest
 **E2. For an ingredient that must be used up, set `usecondition="false"`.**
 If `mincondition` is below 1 and `usecondition` is left on, the ingredient only loses condition and stays. With `mincondition="0"` it isn't touched at all, so the recipe gives something for nothing (`Fabricator.cs:441-446`).
 
-**E3. Crafted quality needs a `<Quality>` element in the item's own XML, plus a `RequiredSkill`.** **(seen)**
+**E3. Crafted quality needs a `<Quality>` element in the item's own XML, and normally a `RequiredSkill` for the skill bonus.** **(seen)** Talents can add quality as well.
 Items that stack get a fixed bonus at skill thresholds; others get a roll. An item extension can't supply this element for crafting.
 
 **E4. `hideinmenus` doesn't hide an item from the fabricator.** **(seen)** Use `requiresrecipe` or `hideifnorecipe`.
@@ -100,7 +101,7 @@ Items that stack get a fixed bonus at skill thresholds; others get a roll. An it
 For each craftable item, compare what deconstructing returns with what it cost. Check `amount` on recipes, outputs that ignore condition, and cheap inputs that return a better material.
 Keep the returned value well under the cheapest shop price. Under 0.9 times the price is a starting point, not a guarantee: daily specials halve the price by default, shop prices vary by about 5%, and talents add output. Use `canbespecial="false"` on risky shop entries.
 
-**E6. Selling ignores quality and condition.** A masterwork and a wreck sell for the same, so don't balance around a price difference.
+**E6. The sell price ignores quality and condition.** A masterwork sells for the same as a normal one, so don't balance around a price difference. Condition only decides whether it can be sold: below 90% the shop refuses it, unless the item sets `AllowSellingWhenBroken` (`CargoManager.cs:566`).
 
 **E7. Old `<Price locationtype="...">` entries still work** (`PriceInfo.cs:149-153`). Use `storeidentifier` in new work, but don't assume old entries are dead when auditing a mod.
 
@@ -122,7 +123,7 @@ The base game's loader skips the element. We haven't confirmed in game that it i
 An item whose identifier is gone disappears from saves. `aliases` on the new item rescues saved items, but not shop stock or deliveries still on the way: those look up the exact identifier and are dropped.
 
 **F6. Check whether a number you change is saved with each item.** **(seen)**
-Attributes marked `IsPropertySaveable.Yes` keep the old value on items already in a save, for example a light's range and colour or a ranged weapon's damage modifier. Accept it and say so in your notes, or add an upgrade step.
+Attributes marked `IsPropertySaveable.Yes` keep the old value on items already in a save, for example a light's range and colour or a ranged weapon's damage modifier. The exception: if the item became an override, or stopped being one, since the save was made, most values come from the XML again (`Item.cs:4726`). Accept it and say so in your notes, or add an upgrade step.
 
 **F7. Recheck old workarounds after each game update.**
 Vanilla fixes bugs too. A workaround for duffel bags piling up in outposts became unnecessary in 1.15.38.1.

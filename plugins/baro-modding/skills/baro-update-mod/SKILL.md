@@ -32,7 +32,7 @@ Read each line as a lead, not a verdict. An attribute vanilla never uses can sti
 
 1. **Keep the original.** Commit the mod exactly as downloaded to its own branch, and never edit that branch.
 2. **Write down where it came from:** every author and fork in the chain, their stated terms, and whether they are still active. Ask before you republish someone's work.
-3. **Read `filelist.xml` first.** Files it doesn't list are never loaded, however important they look.
+3. **Read `filelist.xml` first.** Content files it doesn't list are never loaded, however important they look. Lua is the exception: LuaCs finds scripts through `ModConfig.xml` or the `Lua` folder, so look there too.
 4. **Run the audit,** and read the game's changelog from the mod's `gameversion` to now.
 5. **Sort the differences.** Compare the mod's copy, the vanilla item of that time and the vanilla item now. What differs from both was intended. The rest is just old.
 6. **Show the person a list** of what is broken, what is outdated and what you suggest, before changing numbers.

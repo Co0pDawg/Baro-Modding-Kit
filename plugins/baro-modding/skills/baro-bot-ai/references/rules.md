@@ -7,7 +7,7 @@ Rules without a mark were confirmed by reading the source. **(seen)** means the 
 ## A. Reaching the AI from Lua
 
 **A1. Don't add objectives with `AIObjectiveManager.AddObjective` from Lua.**
-It is a generic method, and MoonSharp hands it null **(seen)**; it then returns without a word (`AIObjectiveManager.cs:108-116`). Use `objective.AddSubObjective(child)` on a live objective, or `Objectives.Add(obj)` after registering the `List<AIObjective>` type.
+It is a generic method, and MoonSharp hands it null **(seen)**; it then returns without a word (`AIObjectiveManager.cs:108-116`). Use `objective.AddSubObjective(child)` on a live objective, or `Objectives.Add(obj)` after registering the `List<AIObjective>` type (unregister it straight after; see rule B8 of the `baro-lua` skill).
 Check: read the manager's list back after adding. Make your test stub of `AddObjective` a no-op too, or the tests pass while the game does nothing.
 
 **A2. Look up every class and member in the source of the game version you target.**
@@ -44,7 +44,7 @@ On failure, turn off that one feature, leave the vanilla result alone and log on
 | 70 | A forced order |
 | 90 | Emergencies |
 
-An order runs only when it is strictly higher than the top autonomous objective (`AIObjectiveManager.cs:257`). `ForceHighestPriority` is cleared after each sort, so set it again for as long as you need it.
+An order runs only when it is strictly higher than the top autonomous objective (`AIObjectiveManager.cs:257`). `ForceHighestPriority` is cleared each time the priority is calculated (`AIObjective.cs:413-418`), so keep setting it for as long as you need it.
 
 **B3. Don't use `IsOrder(x.SourceObjective)` to ask "is this part of an order?"**
 `IsOrder(null)` is true when there is no forced order (`AIObjectiveManager.cs:855-863`), and children made by an `AIObjectiveLoop` never get a `SourceObjective` (`AIObjectiveLoop.cs:228-234`). Check for nil first, and walk the order's own subobjectives.
@@ -92,7 +92,7 @@ To swap ammo types, add your own move objective under the operate objective. Whi
 - It covers docked subs as well, a slice of items per frame.
 - Normally it keeps one best item, with no path check. With `EvaluateAllItems`, at `RunPriority` or above, or when fetching several, it keeps a list and path-checks the best one first.
 - If nothing is found it waits 5 seconds, then abandons.
-- `CheckItem` has no team filter, so residents of a docked outpost can see your crew's items and the reverse.
+- It has no team filter, so residents of a docked outpost can take your crew's items. Your own bots skip items that belong to the outpost unless the search sets `AllowStealing`, which the search for diving gear does in an emergency.
 
 **D2. Don't assume a search hook sees every pick.**
 A `GetItem` objective built for one specific item skips the search (`AIObjectiveGetItem.cs:209-299`). The "get item" order does this, and so can other AI mods.
@@ -130,8 +130,8 @@ Put your work under an objective that already sets it, such as Prepare, or use a
 **E2. Ask `HumanAIController.NeedsDivingGear` instead of reading oxygen and water yourself.**
 It also covers pressure, gaps open to the sea, characters that need no air, and which rooms need a full suit rather than a mask (`HumanAIController.cs:1981-1998`).
 
-**E3. A heavy suit must protect to the bot's depth plus 500 m before a bot accepts it** (`AIObjectiveFindDivingGear.cs:223-233`).
-Suits with a loaded tank rank far above empty ones. If your mod chooses suits, apply the same test or the bot will refuse your choice.
+**E3. Bots strongly prefer a heavy suit rated for their depth plus 500 m** (`AIObjectiveFindDivingGear.cs:48-106, 223-233`).
+They take a weaker one if that is all there is. The exception is a bot that already has a suit too weak for the depth: it looks only for a better one. If your mod chooses suits, apply the same test, or the bot may go looking for another.
 
 ## F. Teams, cost and compatibility
 

@@ -35,7 +35,7 @@ A `.sub` is gzip-compressed XML. Change it with small scripts, check every chang
 
 ## Failures the game doesn't report clearly
 
-- A pin takes 5 wires, and some take fewer: a reactor's `power_out` takes 1. Extra wires are dropped on load.
+- A pin normally takes 5 wires, but some differ: a reactor's `power_out` takes 1. Extra wires are dropped on load.
 - Power joins an output to an input. Two inputs wired together carry nothing, unless one is a junction box or a docking port.
 - In a circuit box, components must come before wires in the XML, or the wires are dropped.
 - A campaign keeps its own copy of the sub. Changing your mod's file doesn't change a running campaign. [Campaign Sub Updater](https://github.com/Co0pDawg/Baro-Campaign-Sub-Updater) is a separate tool for that.

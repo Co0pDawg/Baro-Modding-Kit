@@ -20,7 +20,7 @@ Adding to a copy changes nothing in the game, and `.Count` on a copy reads as ni
 LuaCs registers the game's classes but not its enums (`DefaultLuaRegistrar.cs:166-180`); `InputType` is the exception. `CharacterTeamType` is None 0, Team1 1, Team2 2, FriendlyNPC 3. `LuaUserData.CreateEnumTable` gives you names for the numbers. Our guard that compared a team to a name never matched, and its tests passed because the stub used a string.
 
 **A3. Don't call generic C# methods.** **(probed)**
-The call succeeds, but the method receives null or zero. `AIObjectiveManager.AddObjective` is the usual victim. Use a non-generic method or a registered list's `Add`, then read the result back.
+Given a value or an object, the call succeeds but the method receives null or zero. Given nil, it raises an error. `AIObjectiveManager.AddObjective` is the usual victim. Use a non-generic method or a registered list's `Add`, then read the result back.
 
 **A4. Call delegate fields directly: `f(x)`, never `f:Invoke(x)`.** **(probed)**
 A Lua function can be assigned only to the delegate types listed in LuaCs's `LuaConverters.cs`. If the type isn't there, patch a method instead.
@@ -46,13 +46,13 @@ MoonSharp strings are UTF-16, so `"\226\128\150"` is three characters and never 
 ## B. Hooks and patches
 
 **B1. Give every hook and patch one stable, unique identifier.**
-Names are case-insensitive, and adding the same identifier again replaces the old one. Reloading Lua clears all hooks and patches, so don't write your own unpatch step.
+Adding the same identifier again replaces the old hook. Event names ignore upper and lower case, but for common events such as `think` and `roundStart` the identifier doesn't, so `"MyMod.X"` and `"mymod.x"` are two hooks and removing one leaves the other (`EventService.cs:57, 106-124`). Reloading Lua clears all hooks and patches, so don't write your own unpatch step.
 
 **B2. In a patch callback, a plain `return` keeps the game's result and `return nil` replaces it with null.**
 LuaCs tests whether anything was returned at all (`LuaPatcherService.cs:577-612`). To skip the original, set `ptable.PreventExecution = true` in a Before patch and say why in a comment.
 
 **B3. Always pass `parameterTypes` when a method has overloads.**
-Otherwise LuaCs picks the one with the most parameters and only logs a warning: "has multiple overloads, assuming ..." (`LuaPatcherService.cs:325-402`). Private overloads count too. Search the console for that text.
+Otherwise LuaCs picks the one with the most parameters and only logs a warning: "has multiple overloads, assuming ...". If two tie for the most, it throws (`LuaPatcherService.cs:325-402`). Private overloads count too. Search the console for that text.
 
 **B4. Wrap each hook and patch body in its own `pcall`.**
 If a callback throws, LuaCs logs it and the game carries on with its normal behaviour, every frame. Turn off only the feature that failed, and log once.
@@ -63,7 +63,7 @@ They throw when a game update renames the member. Log which one failed and turn 
 **B6. Patch named methods, not compiler-generated ones** (`<`, `b__`, `DisplayClass`). The names change with any edit to the class.
 
 **B7. You can't register or patch types outside the game's own assemblies while the sandbox is on.**
-That includes code inside DLC plugins. Work through the public game types they build on.
+LuaCs checks type names and assemblies against a fixed list, so code inside DLC plugins is out of reach. Work through the public game types they build on.
 
 **B8. If you must edit a game list, register its exact type, edit, then unregister.**
 Registration is global: it changes what every other mod gets when it reads that list type. Keep it to the one call that needs it, and unregister even when the edit fails.

@@ -15,7 +15,7 @@ Keep a `CREDITS.md` with the Workshop ids and what you used. Your code's licence
 ## The page
 
 - Requirements, including LuaCs and whether it is optional
-- Load order, spelled out. If two packages define the same thing, the one higher in the mod list wins
+- Load order, spelled out. If two packages override the same thing, the one higher in the mod list wins. Two that define the same new identifier without an override give an error
 - What it isn't compatible with, including the original mod
 - Multiplayer: who needs it installed
 - Known issues, and where to report bugs (ask for the game version and mod list)

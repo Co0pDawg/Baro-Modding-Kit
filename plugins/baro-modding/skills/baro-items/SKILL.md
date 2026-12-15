@@ -20,7 +20,7 @@ description: Rules for Barotrauma item XML and item logic - overrides and varian
 
 - **A misspelled or outdated attribute is ignored without any message.** An empty error console proves nothing. Test that each change does something.
 - **A hand-copied override freezes the item in time.** It undoes everything the game changed since you copied it. Generate overrides with a script.
-- **Items already in a save can keep their old numbers.** Some attributes are saved with each item, and the saved value wins.
+- **Items already in a save can keep their old numbers.** Some attributes are saved with each item, and the saved value usually wins.
 - **Effect numbers are per second.** `Condition="-5"` on a one-time event can take almost nothing unless you add `disabledeltatime="true"`.
 - **`OnUse` fires only when somebody uses the item.** A light, beacon or worn item never drains that way.
 - **Melee weapons apply `OnUse` when they hit.** `OnImpact` is for projectiles and thrown items.
@@ -30,7 +30,7 @@ description: Rules for Barotrauma item XML and item logic - overrides and varian
 ## Work in this order
 
 1. **Find the vanilla counterpart** in the installed game's `Content` folder and compare every number with it.
-2. **Check each attribute exists** in the component's class in the game source, as a `[Serialize]` property. The `baro-update-mod` skill's audit script lists attributes no vanilla item uses.
+2. **Check each attribute exists** in the component's class in the game source, as a `[Serialize]` property or read by name. The `baro-update-mod` skill's audit script lists attributes no vanilla item uses.
 3. **Choose the smallest change:** a new item, then a variant, then a generated override. Give each vanilla item one owner across your mods.
 4. **Make the change, then use the item in game once** and read the actual result: condition after one use, shots in ten seconds, items left after one craft.
 5. **Test an old save** made before the change, not only a new game.
