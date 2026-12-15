@@ -59,16 +59,16 @@ python -I scripts/screens.py list
 
 The person can also drop `.png` or `.jpg` files into `<screenshotRoot>/<NN Mod Name>/` directly. Every image there that is not yet in `.published.json` is added to the gallery on the next upload; nothing is ever removed from the gallery. Images of 1 MB or more are shrunk to JPEG copies (at most 1920 px wide) in a temporary folder; the originals are never changed. Screenshots never replace the main preview.
 
-A mod stops (the others go on, and the exit code is 1) when: Barotrauma is running; the title is over 128 bytes; the description is over 8000 bytes (CRLF counted); the change note is empty; a tag is unknown; the versions disagree; a new mod has no preview; a preview is not a PNG/JPEG under 1 MB; or any file choice is ambiguous.
+A mod stops (the others go on, and the exit code is 1) when: Barotrauma is running; the title is over 128 bytes; the description is over 8000 bytes (CRLF counted); the change note is empty; a tag is unknown or the tag list is empty; the versions disagree; a new mod has no preview; a "new" mod already has a Workshop id in `.published.json` or published text in `done/` (its filelist lost the `steamworkshopid`: add it back); a preview is not a PNG/JPEG under 1 MB; or any file choice is ambiguous.
 
 ## What an upload does
 
 Mirroring the game's Publish tab (Barotrauma 1.15.38.1, `PublishTab.cs`, client `Steam/Workshop.cs`):
 
 1. Copies the LocalMods package to a temporary staging folder, skipping dot-files and dot-folders. Only the staged `filelist.xml` is changed: `name` = title, `modversion`, `gameversion` = the installed game's version (from `Barotrauma.deps.json`); `expectedhash` and `installtime` are removed (an empty hash skips the game's load check; a wrong one is fatal).
-2. New mod: creates the Workshop item and writes its `steamworkshopid` into the LocalMods `filelist.xml` at once, so a failed upload is retried as an update instead of creating a second item.
+2. New mod: creates the Workshop item, prints its id, and writes its `steamworkshopid` into the LocalMods `filelist.xml` at once, so a failed upload is retried as an update instead of creating a second item. If that write fails, nothing is uploaded. After any failed first upload, publish.py checks the filelist: if the id is there it prints the full retry command; if not, it says to add the id by hand first. It also marks the item as pending in `.published.json`, so the retry goes on even if Steam cannot list the half-made item yet.
 3. Sets title, description (if any), language (english), metadata `gameversion=…;modversion=…`, tags (if given), visibility (new items public like the game, updates unchanged unless `--visibility`), content, preview (if any), and adds gallery images. Then submits with the change note and shows progress.
-4. After success: writes `modversion`, `steamworkshopid` and `gameversion` into the LocalMods `filelist.xml` (other attributes and the file's formatting kept, `expectedhash`/`installtime` dropped as the game does), moves the used description and change note into `done/`, records the gallery images in `.published.json`, and prints the item's link. If Steam says the Workshop legal agreement needs accepting, the item stays hidden until it is accepted on that page.
+4. After success: writes `modversion`, `steamworkshopid` and `gameversion` into the LocalMods `filelist.xml` (other attributes and the file's formatting kept, `expectedhash`/`installtime` dropped as the game does), moves the used description and change note into `done/`, records the gallery images in `.published.json`, and prints the item's link. If one of these steps fails after the upload, the others still run and the mod is reported as failed with the step named. If Steam says the Workshop legal agreement needs accepting, the item stays hidden until it is accepted on that page.
 
 It never changes a collection, never publishes to another app, and never removes gallery images.
 

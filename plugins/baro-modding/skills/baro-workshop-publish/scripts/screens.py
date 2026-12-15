@@ -65,6 +65,7 @@ class PublishedRecord(TypedDict):
 
     workshopId: str | None
     images: list[PublishedImage]
+    pending: bool
 
 
 @dataclass(frozen=True)
@@ -223,14 +224,16 @@ def load_published(folder: Path) -> PublishedRecord:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return PublishedRecord(workshopId=None, images=[])
+        return PublishedRecord(workshopId=None, images=[], pending=False)
     except (OSError, ValueError) as err:
         raise layout.LayoutError(f"cannot read {path}: {err}") from err
     if not isinstance(data, dict) or not isinstance(data.get("images"), list):
         raise layout.LayoutError(f"{path} is not a published-images record")
     wid = data.get("workshopId")
     return PublishedRecord(
-        workshopId=str(wid) if wid else None, images=list(data["images"])
+        workshopId=str(wid) if wid else None,
+        images=list(data["images"]),
+        pending=bool(data.get("pending")),
     )
 
 
@@ -246,11 +249,19 @@ def unpublished(folder: Path, record: PublishedRecord) -> list[Path]:
 
 
 def record_published(
-    folder: Path, workshop_id: str, images: list[Path], when: datetime
+    folder: Path,
+    workshop_id: str,
+    images: list[Path],
+    when: datetime,
+    pending: bool = False,
 ) -> None:
-    """Add uploaded images and the item id to the folder's .published.json (written atomically)."""
+    """Add uploaded images and the item id to the folder's .published.json (written atomically).
+
+    pending marks an item that was created but whose first upload did not finish.
+    """
     record = load_published(folder)
     record["workshopId"] = workshop_id
+    record["pending"] = pending
     stamp = when.isoformat(timespec="seconds")
     for image in images:
         record["images"].append(
@@ -260,7 +271,11 @@ def record_published(
     path = folder / PUBLISHED_FILE
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def prepare(

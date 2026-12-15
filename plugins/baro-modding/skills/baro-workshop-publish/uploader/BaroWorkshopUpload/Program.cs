@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
 using BaroWorkshopUpload.Core;
-using Steamworks;
 
 namespace BaroWorkshopUpload;
 
@@ -68,10 +67,10 @@ internal static class Program
     {
         try
         {
-            using SteamWorkshop steam = SteamWorkshop.Start();
+            using SteamWorkshop steam = SteamWorkshop.Start(timeout);
             ulong user = SteamWorkshop.UserSteamId;
             Console.Error.WriteLine($"Steam API started as Barotrauma ({SteamWorkshop.BarotraumaAppId}); user {user}");
-            ItemInfo? info = itemId is ulong id ? steam.QueryItem(id, timeout) : null;
+            ItemInfo? info = itemId is ulong id ? steam.QueryItem(id) : null;
             if (info is not null)
             {
                 Console.Error.WriteLine($"item {info.Id}: '{info.Title}', tags [{string.Join(", ", info.Tags)}], {info.Visibility}, updated {info.TimeUpdated:u}, {info.AdditionalPreviews} additional preview(s), metadata '{info.Metadata}'");
@@ -106,100 +105,22 @@ internal static class Program
             return Usage("invalid job: " + string.Join("; ", errors));
         }
 
-        ulong? workshopId = job.ParsedWorkshopId;
-        bool created = false;
-        bool needsLegalAgreement = false;
-        string? staging = null;
         try
         {
-            // Step 1-2: a staged copy without dot-files, with only filelist.xml rewritten.
-            staging = Staging.Create(job.LocalModDir, Path.GetTempPath(), job.Title, job.ModVersion, job.GameVersion);
-            using SteamWorkshop steam = SteamWorkshop.Start();
-            if (workshopId is null)
-            {
-                // Step 3: create the item, then record its id in the LOCAL filelist at once, before the
-                // content upload, so a failed upload is retried as an update and never makes a second item.
-                (ulong newId, bool needs) = steam.CreateItem(timeout);
-                workshopId = newId;
-                created = true;
-                needsLegalAgreement |= needs;
-                Console.Error.WriteLine($"created Workshop item {newId}");
-                FilelistEditor.EditFile(Path.Combine(job.LocalModDir, FilelistEditor.FileName), xml => FilelistEditor.SetWorkshopId(xml, newId));
-                FilelistEditor.EditFile(Path.Combine(staging, FilelistEditor.FileName), xml => FilelistEditor.SetWorkshopId(xml, newId));
-            }
-
-            // Step 4: the same fields the game's UgcEditor sets (PublishTab.cs:333-346, UgcEditor.cs:182-240).
-            UGCUpdateHandle_t handle = steam.StartUpdate(workshopId.Value);
-            SteamWorkshop.Require(SteamUGC.SetItemTitle(handle, job.Title), "SetItemTitle");
-            if (job.DescriptionFile is not null)
-            {
-                SteamWorkshop.Require(SteamUGC.SetItemDescription(handle, PublishJob.ReadText(job.DescriptionFile)), "SetItemDescription");
-            }
-
-            SteamWorkshop.Require(SteamUGC.SetItemUpdateLanguage(handle, job.Language), "SetItemUpdateLanguage");
-            SteamWorkshop.Require(SteamUGC.SetItemMetadata(handle, $"gameversion={job.GameVersion};modversion={job.ModVersion}"), "SetItemMetadata");
-            if (job.Tags is not null)
-            {
-                SteamWorkshop.Require(SteamUGC.SetItemTags(handle, [.. job.Tags], false), "SetItemTags");
-            }
-
-            if (job.Visibility is not null)
-            {
-                SteamWorkshop.Require(SteamUGC.SetItemVisibility(handle, SteamWorkshop.ParseVisibility(job.Visibility)), "SetItemVisibility");
-            }
-
-            SteamWorkshop.Require(SteamUGC.SetItemContent(handle, Path.GetFullPath(staging)), "SetItemContent");
-            if (job.PreviewFile is not null)
-            {
-                SteamWorkshop.Require(SteamUGC.SetItemPreview(handle, Path.GetFullPath(job.PreviewFile)), "SetItemPreview");
-            }
-
-            // Gallery images are only added; existing additional previews are never removed.
-            foreach (string image in job.GalleryFiles)
-            {
-                SteamWorkshop.Require(SteamUGC.AddItemPreviewFile(handle, Path.GetFullPath(image), EItemPreviewType.k_EItemPreviewType_Image), "AddItemPreviewFile");
-            }
-
-            // Step 5: submit with the change note and wait.
-            SubmitItemUpdateResult_t submitted = steam.Submit(handle, PublishJob.ReadText(job.ChangeNoteFile), timeout);
-            needsLegalAgreement |= submitted.m_bUserNeedsToAcceptWorkshopLegalAgreement;
-            bool ok = submitted.m_eResult == EResult.k_EResultOK;
-            Console.Error.WriteLine(ok ? $"published item {workshopId}" : $"SubmitItemUpdate failed: {submitted.m_eResult}");
-            WriteResult(new
-            {
-                ok,
-                workshopId = workshopId.Value.ToString(CultureInfo.InvariantCulture),
-                created,
-                needsLegalAgreement,
-                result = submitted.m_eResult.ToString(),
-            });
-            return ok ? 0 : 1;
+            PublishOutcome outcome = Publisher.Run(job, () => SteamWorkshop.Start(timeout), Path.GetTempPath(), Console.Error);
+            WriteResult(outcome);
+            return outcome.Ok ? 0 : 1;
         }
-        catch (Exception ex) when (IsExpected(ex))
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
         {
             Console.Error.WriteLine($"error: {ex.Message}");
-            WriteResult(new
-            {
-                ok = false,
-                workshopId = workshopId?.ToString(CultureInfo.InvariantCulture),
-                created,
-                needsLegalAgreement,
-                result = (ex as SteamException)?.Result?.ToString(),
-                error = ex.Message,
-            });
+            WriteResult(new { ok = false, error = ex.Message });
             return 1;
-        }
-        finally
-        {
-            if (staging is not null && Directory.Exists(staging))
-            {
-                Directory.Delete(staging, recursive: true);
-            }
         }
     }
 
     private static bool IsExpected(Exception ex)
-        => ex is SteamException or TimeoutException or IOException or UnauthorizedAccessException
+        => ex is WorkshopException or TimeoutException or IOException or UnauthorizedAccessException
             or FormatException or DllNotFoundException or BadImageFormatException;
 
     private static void WriteResult(object result) => Console.Out.WriteLine(JsonSerializer.Serialize(result, JsonOptions));

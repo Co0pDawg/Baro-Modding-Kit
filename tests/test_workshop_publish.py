@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import stat
+import sys
 from typing import Any
 
 import layout
@@ -478,19 +481,32 @@ def test_overrides_need_one_selector(desk: Desk) -> None:
         publish.main(["18", "14", "--tags", "QOL", "--config", str(desk.config_path)])
 
 
+def _created_but_failed(desk: Desk, record_id: bool) -> Any:
+    """A fake uploader that creates item 42, optionally records it locally, then fails."""
+    filelist = desk.local / "SupplyLines" / "filelist.xml"
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        if record_id:
+            publish.rewrite_local_filelist(filelist, "42", "0.1.0", GAME_VERSION)
+        return {
+            "ok": False,
+            "created": True,
+            "workshopId": "42",
+            "result": "k_EResultTimeout",
+        }
+
+    return fake
+
+
 def test_failed_first_upload_prints_a_full_retry(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _new_mod(desk)
     plan = _plan(desk, "18")
-    monkeypatch.setattr(
-        publish,
-        "run_uploader",
-        lambda exe, args: {"ok": False, "created": True, "workshopId": "42"},
-    )
+    monkeypatch.setattr(publish, "run_uploader", _created_but_failed(desk, True))
     assert not publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
     out = capsys.readouterr().out
-    assert "Item 42 was created" in out
+    assert "Item 42 was created and its id written to filelist.xml" in out
     for flag in (
         f'--description "{plan.description}"',
         f'--change-note "{plan.change_note}"',
@@ -500,3 +516,220 @@ def test_failed_first_upload_prints_a_full_retry(
     ):
         assert flag in out
     assert not (desk.text / "18 Supply Lines" / "done").exists()
+    record = screens.load_published(desk.shots / "18 Supply Lines")
+    assert (record["workshopId"], record["pending"]) == ("42", True)
+
+
+def test_failed_first_upload_not_recorded_says_so(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    plan = _plan(desk, "18")
+    monkeypatch.setattr(publish, "run_uploader", _created_but_failed(desk, False))
+    assert not publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
+    out = capsys.readouterr().out
+    filelist = desk.local / "SupplyLines" / "filelist.xml"
+    assert (
+        f'Item 42 was created but NOT recorded: add steamworkshopid="42" to {filelist}'
+        in out
+    )
+    assert "To retry" not in out
+    # The next dry run refuses to make a second item.
+    assert any(
+        p.startswith("published as item 42 per .published.json")
+        for p in _plan(desk, "18").problems
+    )
+
+
+def test_uploader_crash_after_create_keeps_the_id(tmp_path: Path) -> None:
+    fake = tmp_path / "fake_uploader.py"
+    fake.write_text(
+        "import sys\n"
+        "print('created Workshop item 4242', file=sys.stderr, flush=True)\n"
+        "print('Setting breakpad minidump AppID = 602960')\n"
+        "sys.exit(3)\n",
+        encoding="utf-8",
+    )
+    result = publish.run_uploader(Path(sys.executable), ["-I", str(fake)])
+    assert result["ok"] is False and result["created"] is True
+    assert result["workshopId"] == "4242"
+    assert "exited 3 without a result line" in result["error"]
+
+
+def test_uploader_result_line_is_read_after_other_output(tmp_path: Path) -> None:
+    fake = tmp_path / "fake_uploader.py"
+    fake.write_text(
+        "import sys\n"
+        "print('Setting breakpad minidump AppID = 602960')\n"
+        'print(\'{"ok": true, "workshopId": "5", "created": false}\')\n',
+        encoding="utf-8",
+    )
+    assert publish.run_uploader(Path(sys.executable), ["-I", str(fake)]) == {
+        "ok": True,
+        "workshopId": "5",
+        "created": False,
+    }
+
+
+def _readonly(path: Path) -> Any:
+    """Make writing `path` fail on this OS: the file on Windows, its folder elsewhere."""
+    target = path if os.name == "nt" else path.parent
+    old = target.stat().st_mode
+    target.chmod(stat.S_IREAD | (stat.S_IEXEC if target.is_dir() else 0))
+    return lambda: target.chmod(old)
+
+
+def test_after_step_failure_runs_the_others_and_reports(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _update_mod(desk)
+    shots = desk.shots / "14 Assigned Suits"
+    shots.mkdir()
+    (shots / "a.jpg").write_bytes(b"\xff\xd8\xff" + b"1" * 10)
+    plan = _plan(desk, "14")
+    results = iter(
+        [
+            {"ok": True, "item": {"title": "Assigned Suits"}},
+            {"ok": True, "workshopId": "3855798324"},
+        ]
+    )
+    monkeypatch.setattr(publish, "run_uploader", lambda exe, args: next(results))
+    filelist = desk.local / "AssignedSuits" / "filelist.xml"
+    before = filelist.read_bytes()
+    restore = _readonly(filelist)
+    try:
+        assert not publish.publish_one(
+            plan, desk.root / "fake.exe", datetime(2026, 12, 15)
+        )
+    finally:
+        restore()
+    out = capsys.readouterr().out
+    assert f"UPLOADED item 3855798324, but updating {filelist} failed" in out
+    assert filelist.read_bytes() == before
+    assert not (filelist.parent / "filelist.xml.tmp").exists()
+    assert [i["file"] for i in screens.load_published(shots)["images"]] == ["a.jpg"]
+    assert (
+        desk.text
+        / "14 Assigned Suits"
+        / "done"
+        / "14 Assigned Suits - change note 1.0.1.txt"
+    ).is_file()
+
+
+def test_published_id_without_filelist_id_stops(desk: Desk) -> None:
+    _new_mod(desk)
+    folder = desk.shots / "18 Supply Lines"
+    folder.mkdir()
+    (folder / ".published.json").write_text(
+        json.dumps({"workshopId": "999", "images": []}), encoding="utf-8"
+    )
+    assert _plan(desk, "18").problems == [
+        "published as item 999 per .published.json; filelist.xml has no steamworkshopid; add it or pass --mod-dir"
+    ]
+
+
+def test_done_history_without_filelist_id_stops(desk: Desk) -> None:
+    _new_mod(desk)
+    desk.draft("18 Supply Lines", "18 Supply Lines - change note.txt", where="done")
+    problems = _plan(desk, "18").problems
+    assert len(problems) == 1 and problems[0].startswith(
+        "done/ already holds published text"
+    )
+
+
+@pytest.mark.parametrize("tags", ["", " , "])
+def test_empty_tag_list_stops(desk: Desk, tags: str) -> None:
+    _new_mod(desk)
+    plan = _plan(desk, "18", publish.Overrides(tags=tags))
+    assert plan.problems == [
+        "empty tag list: name at least one tag (the game never sends an empty set)"
+    ]
+
+
+def test_empty_parentheses_in_the_name_stop(desk: Desk) -> None:
+    desk.draft("14 Suits", "14 Suits - change note 1.0.1.txt")
+    desk.draft("14 Suits", "14 Suits - description 1.0.1 ().txt")
+    desk.mod("Suits", "Suits", "1.0.1", "1")
+    assert any(p.startswith("empty tag list") for p in _plan(desk, "14").problems)
+
+
+def test_update_check_failure_stops_unless_pending(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _update_mod(desk)
+    calls: list[str] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        if args[0] == "check":
+            return {"ok": False, "error": "k_EResultFileNotFound"}
+        return {"ok": True, "workshopId": "3855798324"}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert not publish.publish_one(
+        _plan(desk, "14"), desk.root / "fake.exe", datetime(2026, 12, 15)
+    )
+    assert calls == ["check"]
+    assert "STOP: cannot read item 3855798324" in capsys.readouterr().out
+    folder = desk.shots / "14 Assigned Suits"
+    screens.record_published(
+        folder, "3855798324", [], datetime(2026, 12, 15), pending=True
+    )
+    plan = _plan(desk, "14")
+    assert plan.pending
+    assert publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
+    assert calls == ["check", "check", "publish"]
+    assert "going on, as its first upload never finished" in capsys.readouterr().out
+    assert screens.load_published(folder)["pending"] is False
+
+
+def test_title_change_is_reported(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _update_mod(desk)
+    results = iter(
+        [
+            {"ok": True, "item": {"title": "Old Name"}},
+            {"ok": True, "workshopId": "3855798324"},
+        ]
+    )
+    monkeypatch.setattr(publish, "run_uploader", lambda exe, args: next(results))
+    assert publish.publish_one(
+        _plan(desk, "14"), desk.root / "fake.exe", datetime(2026, 12, 15)
+    )
+    assert (
+        "warning: the Workshop title was 'Old Name'; it is now 'Assigned Suits'"
+        in capsys.readouterr().out
+    )
+
+
+def test_other_screenshot_folder_with_the_number_is_named(desk: Desk) -> None:
+    desk.draft("06 EK", "06d EK Arm - change note 1.2.1.txt")
+    desk.mod("Arm", "EK Arm", "1.2.1", "5")
+    (desk.shots / "06 EK").mkdir()
+    (desk.shots / "06d EK Arm").mkdir()
+    (desk.shots / "07 Other").mkdir()
+    warnings = _plan(desk, "06d").warnings
+    assert warnings == [
+        f"screenshots in {desk.shots / '06 EK'} are not used; this mod's gallery folder is {desk.shots / '06d EK Arm'}"
+    ]
+
+
+def test_duplicate_selectors_are_refused(desk: Desk) -> None:
+    with pytest.raises(SystemExit):
+        publish.main(["14", "14", "--config", str(desk.config_path)])
+
+
+def test_yes_rechecks_the_game_before_each_upload(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    answers = iter([False, True])
+    monkeypatch.setattr(publish, "game_running", lambda: next(answers))
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: pytest.fail("uploaded while the game ran"),
+    )
+    assert publish.main(["18", "--yes", "--config", str(desk.config_path)]) == 1
+    assert "STOP: Barotrauma is running" in capsys.readouterr().out

@@ -24,6 +24,7 @@ Exit codes: 0 every mod ready (or published), 1 a mod stopped or failed, 2 usage
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
@@ -34,7 +35,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any
+import xml.etree.ElementTree as ET
 
 _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
@@ -100,6 +103,7 @@ class Plan:
     gallery: list[Path] = field(default_factory=list)
     visibility: str | None = None
     game_version: str = ""
+    pending: bool = False
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -238,7 +242,7 @@ def plan_mod(
         record = screens.load_published(plan.gallery_dir)
     except layout.LayoutError as err:
         plan.problems.append(str(err))
-        record = screens.PublishedRecord(workshopId=None, images=[])
+        record = screens.PublishedRecord(workshopId=None, images=[], pending=False)
 
     if ov.mod_dir is not None:
         found = [m for m in mods if m.folder.resolve() == ov.mod_dir.resolve()]
@@ -297,6 +301,19 @@ def plan_mod(
         plan.warnings.append(
             f"{screens.PUBLISHED_FILE} records item {record['workshopId']} but filelist.xml has {plan.workshop_id}"
         )
+    if plan.new and record["workshopId"]:
+        plan.problems.append(
+            f"published as item {record['workshopId']} per {screens.PUBLISHED_FILE}; filelist.xml has no "
+            "steamworkshopid; add it or pass --mod-dir"
+        )
+    if plan.new and mod.done:
+        names = "; ".join(d.path.name for d in mod.done)
+        plan.problems.append(
+            f"done/ already holds published text ({names}); filelist.xml has no steamworkshopid; "
+            "add it or pass --mod-dir"
+        )
+    plan.pending = bool(record["pending"]) and record["workshopId"] == plan.workshop_id
+    _warn_other_shot_folders(plan, Path(config["screenshotRoot"]), mod)
     _pick_text(plan, mod, ov, version=plan.version)
     _pick_images(plan, config, mod, ov, record)
     if ov.visibility is not None:
@@ -304,6 +321,24 @@ def plan_mod(
     elif plan.new:
         plan.visibility = "public"
     return plan
+
+
+def _warn_other_shot_folders(plan: Plan, root: Path, mod: layout.ModText) -> None:
+    """Warn about screenshot folders with the mod's number but another name: they are not read."""
+    number = re.match(r"\d+", mod.prefix)
+    if number is None or not root.is_dir():
+        return
+    for folder in sorted(root.iterdir()):
+        m = re.match(r"(\d+)[a-z]? ", folder.name, re.IGNORECASE)
+        if (
+            folder.is_dir()
+            and m is not None
+            and int(m.group(1)) == int(number.group(0))
+            and folder.name != mod.prefix
+        ):
+            plan.warnings.append(
+                f"screenshots in {folder} are not used; this mod's gallery folder is {plan.gallery_dir}"
+            )
 
 
 def _pick_text(plan: Plan, mod: layout.ModText, ov: Overrides, version: str) -> None:
@@ -366,6 +401,10 @@ def _pick_text(plan: Plan, mod: layout.ModText, ov: Overrides, version: str) -> 
         if unknown:
             plan.problems.append(
                 f"unknown tag(s): {', '.join(unknown)}; allowed: {', '.join(TAGS)}"
+            )
+        elif not tags:
+            plan.problems.append(
+                "empty tag list: name at least one tag (the game never sends an empty set)"
             )
         plan.tags = tags
     elif new:
@@ -549,7 +588,11 @@ def rewrite_local_filelist(
     )
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_bytes((b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8"))
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def move_to_done(files: list[Path], folder: Path) -> list[str]:
@@ -597,36 +640,62 @@ def game_running() -> bool:
     )
 
 
+_CREATED = re.compile(r"created Workshop item (\d+)")
+
+
 def run_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
-    """Run the uploader, letting its progress text through, and return its JSON result line."""
+    """Run the uploader and return its JSON result line.
+
+    Its progress text (stderr) is passed through as it comes. When it reports a created item
+    there, the id is kept in the result even if the uploader dies before its result line.
+    """
     if not exe.is_file():
         return {
             "ok": False,
             "error": f"uploader not built: {exe} (see SKILL.md, 'Build the uploader')",
         }
     sys.stdout.flush()  # keep our lines ahead of the uploader's progress text
-    proc = subprocess.run(
+    created: str | None = None
+    with subprocess.Popen(
         [str(exe), *args],
         cwd=str(exe.parent),
         stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        check=False,
-    )
-    for line in reversed(proc.stdout.splitlines()):
+    ) as proc:
+        out_lines: list[str] = []
+        reader = threading.Thread(
+            target=lambda: out_lines.extend(proc.stdout or []), daemon=True
+        )
+        reader.start()
+        for line in proc.stderr or []:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+            m = _CREATED.search(line)
+            if m is not None:
+                created = m.group(1)
+        reader.join()
+        code = proc.wait()
+    result: dict[str, Any] = {
+        "ok": False,
+        "error": f"uploader exited {code} without a result line",
+    }
+    for line in reversed(out_lines):
         line = line.strip()
         if line.startswith("{"):
             try:
-                result: dict[str, Any] = json.loads(line)
+                result = json.loads(line)
             except ValueError:
                 continue
             result.setdefault("ok", False)
-            return result
-    return {
-        "ok": False,
-        "error": f"uploader exited {proc.returncode} without a result line",
-    }
+            break
+    if created is not None:
+        result["created"] = True
+        if not result.get("workshopId"):
+            result["workshopId"] = created
+    return result
 
 
 def published_version(check: dict[str, Any]) -> str | None:
@@ -642,8 +711,8 @@ def published_version(check: dict[str, Any]) -> str | None:
 def retry_hint(plan: Plan, workshop_id: str) -> str:
     """Explain how to retry a new item whose content upload failed after it was created.
 
-    The id is already in filelist.xml, so a rerun is an update: it must name the new-mod files
-    and set the preview and visibility itself.
+    Call it only when filelist.xml really holds the id: a rerun is then an update, so it
+    must name the new-mod files and set the preview and visibility itself.
     """
     parts = [f"publish.py {plan.selector} --yes"]
     for flag, value in (
@@ -662,20 +731,56 @@ def retry_hint(plan: Plan, workshop_id: str) -> str:
     )
 
 
+def _after_failed_create(plan: Plan, workshop_id: str, now: datetime) -> None:
+    """Say how to go on after a new item was created but its upload failed."""
+    if plan.local is None:
+        return
+    filelist = plan.local.folder / "filelist.xml"
+    try:
+        recorded = layout.filelist_attrs(filelist).get("steamworkshopid")
+    except (OSError, ET.ParseError):
+        recorded = None
+    if recorded == workshop_id:
+        print(f"  {retry_hint(plan, workshop_id)}")
+    else:
+        print(
+            f'  Item {workshop_id} was created but NOT recorded: add steamworkshopid="{workshop_id}" '
+            f"to {filelist} before rerunning, or the rerun creates a second item."
+        )
+    if plan.gallery_dir is not None:
+        try:
+            screens.record_published(
+                plan.gallery_dir, workshop_id, [], now, pending=True
+            )
+        except (OSError, layout.LayoutError) as err:
+            print(
+                f"  could not record item {workshop_id} in {screens.PUBLISHED_FILE}: {err}"
+            )
+
+
 def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
-    """Upload one ready plan and do the after-steps. Returns True on success."""
+    """Upload one ready plan and do the after-steps. Returns True only when all of it worked."""
     if plan.local is None or plan.text is None:
         raise ValueError("plan is not ready")
+    live_title: str | None = None
     if not plan.new:
         check = run_uploader(exe, ["check", "--item", str(plan.workshop_id)])
-        if not check.get("ok"):
+        if check.get("ok"):
+            live_title = (check.get("item") or {}).get("title")
+            current = published_version(check)
+            if current == plan.version:
+                print(f"  warning: the Workshop item already says modversion {current}")
+        elif plan.pending:
+            # The item was created but its first upload failed, so Steam may not list it yet.
+            print(
+                f"  warning: cannot read item {plan.workshop_id} ({check.get('error', check)}); "
+                "going on, as its first upload never finished"
+            )
+        else:
             print(
                 f"  STOP: cannot read item {plan.workshop_id}: {check.get('error', check)}"
             )
             return False
-        current = published_version(check)
-        if current == plan.version:
-            print(f"  warning: the Workshop item already says modversion {current}")
     with tempfile.TemporaryDirectory(prefix="baro-publish-") as tmp:
         try:
             gallery = screens.prepare(plan.gallery, Path(tmp) / "gallery")
@@ -690,24 +795,56 @@ def publish_one(plan: Plan, exe: Path, now: datetime) -> bool:
     workshop_id = str(result.get("workshopId") or plan.workshop_id or "")
     if not result.get("ok"):
         print(f"  FAILED: {result.get('result') or result.get('error') or result}")
-        if result.get("created") and workshop_id:
-            print(f"  {retry_hint(plan, workshop_id)}")
+        if plan.new and result.get("created") and workshop_id:
+            _after_failed_create(plan, workshop_id, now)
         return False
-    rewrite_local_filelist(
-        plan.local.folder / "filelist.xml", workshop_id, plan.version, plan.game_version
-    )
-    print(f"  filelist.xml: modversion {plan.version}, steamworkshopid {workshop_id}")
-    used = [p for p in (plan.description, plan.change_note) if p is not None]
-    for line in move_to_done(used, plan.text.folder):
-        print(f"  {line}")
+    ok = True
+
+    def step(name: str, action: Callable[[], None]) -> None:
+        nonlocal ok
+        try:
+            action()
+        except (OSError, layout.LayoutError) as err:
+            ok = False
+            print(f"  UPLOADED item {workshop_id}, but {name} failed: {err}")
+
     if plan.gallery_dir is not None:
-        screens.record_published(plan.gallery_dir, workshop_id, plan.gallery, now)
+        gallery_dir = plan.gallery_dir
+        step(
+            "recording the gallery images",
+            lambda: screens.record_published(
+                gallery_dir, workshop_id, plan.gallery, now
+            ),
+        )
+    filelist = plan.local.folder / "filelist.xml"
+    step(
+        f"updating {filelist}",
+        lambda: rewrite_local_filelist(
+            filelist, workshop_id, plan.version, plan.game_version
+        ),
+    )
+    if ok:
+        print(
+            f"  filelist.xml: modversion {plan.version}, steamworkshopid {workshop_id}"
+        )
+    text_folder = plan.text.folder
+    used = [p for p in (plan.description, plan.change_note) if p is not None]
+    step(
+        "moving the text into done/",
+        lambda: print(
+            "\n".join(f"  {line}" for line in move_to_done(used, text_folder))
+        ),
+    )
     print(f"  published: {ITEM_URL.format(workshop_id)}")
+    if live_title is not None and live_title != plan.title:
+        print(
+            f"  warning: the Workshop title was '{live_title}'; it is now '{plan.title}'"
+        )
     if result.get("needsLegalAgreement"):
         print(
             "  Steam hides the item until you accept the Workshop legal agreement: open the link above."
         )
-    return True
+    return ok
 
 
 def check_steam(plans: list[Plan], exe: Path) -> int:
@@ -793,6 +930,8 @@ def main(argv: list[str] | None = None) -> int:
         args.mod_dir,
         args.visibility,
     )
+    if len({s.strip().casefold() for s in args.selectors}) != len(args.selectors):
+        parser.error("each SEL may be given only once")
     if len(args.selectors) > 1 and any(v is not None for v in vars(ov).values()):
         parser.error(
             "--description, --change-note, --preview, --tags, --mod-dir and --visibility need exactly one SEL"

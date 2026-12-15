@@ -102,6 +102,11 @@ public sealed class PublishJob
         }
 
         CheckText(ChangeNoteFile, "changeNoteFile", MaxChangeNoteBytes, errors);
+        if (Tags is { Count: 0 })
+        {
+            errors.Add("tags is empty: give at least one tag, or null to keep the item's tags");
+        }
+
         foreach (string tag in Tags ?? [])
         {
             if (!AllowedTags.Contains(tag, StringComparer.Ordinal))

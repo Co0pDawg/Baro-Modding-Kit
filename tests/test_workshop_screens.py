@@ -116,6 +116,9 @@ def test_published_record_dedups_by_name_and_content(tmp_path: Path) -> None:
     record = screens.load_published(folder)
     assert record["workshopId"] == "42"
     assert [p.name for p in screens.unpublished(folder, record)] == ["b.png"]
+    # A published name stays published even when its content changes.
+    (folder / "a.jpg").write_bytes(JPG + b"edited")
+    assert [p.name for p in screens.unpublished(folder, record)] == ["b.png"]
     (folder / screens.PUBLISHED_FILE).write_text("[]", encoding="utf-8")
     with pytest.raises(layout.LayoutError):
         screens.load_published(folder)

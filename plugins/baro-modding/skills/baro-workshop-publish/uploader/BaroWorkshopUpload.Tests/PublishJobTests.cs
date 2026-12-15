@@ -64,6 +64,15 @@ public sealed class PublishJobTests : IDisposable
     }
 
     [Fact]
+    public void Validate_EmptyTagList_IsRejected()
+    {
+        IReadOnlyList<string> errors = MakeJob(tags: []).Validate();
+
+        Assert.Single(errors);
+        Assert.Contains("tags is empty", errors[0], StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Validate_DescriptionOverLimitOnlyWithCrlf_IsRejected()
     {
         string line = new('x', 99);
