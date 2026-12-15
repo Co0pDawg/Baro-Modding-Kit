@@ -1,0 +1,116 @@
+"""`sub.py`: every subcommand through `main`, including the no-overwrite rule and exit codes."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+import sub
+import subfile
+from subfixtures import CLEAN_SUB, PREFABS, edit, with_crlf
+from test_wire_channels import SUB as DIAGONAL_SUB
+
+
+def _run(capsys: pytest.CaptureFixture[str], *args: object) -> tuple[int, str, str]:
+    code = sub.main([str(a) for a in args])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+@pytest.fixture()
+def cache(tmp_path: Path) -> Path:
+    path = tmp_path / "prefabs.json"
+    path.write_text(json.dumps(PREFABS), encoding="utf-8")
+    return path
+
+
+def test_unpack_pack_round_trip_is_byte_exact(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    text = with_crlf(CLEAN_SUB)
+    original = tmp_path / "boat.sub"
+    subfile.write_sub(original, text)
+    assert _run(capsys, "unpack", original)[0] == 0
+    xml_path = tmp_path / "boat.xml"
+    assert xml_path.read_bytes() == text.encode("utf-8")
+    packed = tmp_path / "packed.sub"
+    assert _run(capsys, "pack", xml_path, "-o", packed)[0] == 0
+    assert subfile.read_sub(packed) == text
+
+
+def test_writes_refuse_to_overwrite_without_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    original = tmp_path / "boat.sub"
+    subfile.write_sub(original, CLEAN_SUB)
+    xml_path = tmp_path / "boat.xml"
+    xml_path.write_bytes(b"keep me")
+    code, _, err = _run(capsys, "unpack", original)
+    assert code == 2 and "exists; pass --force" in err
+    assert xml_path.read_bytes() == b"keep me"
+    code, out, _ = _run(capsys, "unpack", original, "--force")
+    assert code == 0 and "Backed up" in out
+    backups = list(tmp_path.glob("boat.xml.*.bak"))
+    assert len(backups) == 1 and backups[0].read_bytes() == b"keep me"
+    assert xml_path.read_bytes() == CLEAN_SUB.encode("utf-8")
+
+
+def test_pack_rejects_malformed_xml(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bad = tmp_path / "bad.xml"
+    bad.write_text("<Submarine>", encoding="utf-8")
+    code, _, err = _run(capsys, "pack", bad)
+    assert code == 2 and "not well-formed" in err
+    assert not (tmp_path / "bad.sub").exists()
+
+
+def test_check_ok_and_fail(tmp_path: Path, cache: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    good = tmp_path / "good.sub"
+    subfile.write_sub(good, CLEAN_SUB)
+    code, out, _ = _run(capsys, "check", good, "--prefabs", cache)
+    assert code == 0
+    assert out.startswith(f"OK {good} (entities=11, items=11, wires=4,")
+    bad = tmp_path / "bad.xml"
+    bad.write_bytes(edit(CLEAN_SUB, 'rect="100,0,16,16">', 'rect="100,0,16,16" linked="999">').encode("utf-8"))
+    code, out, _ = _run(capsys, "check", bad, "--prefabs", cache)
+    assert (code, out) == (1, "FAIL bad linked ref 999 on #2 lamp\n")
+
+
+def test_check_without_a_game_folder_is_an_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BAROTRAUMA_DIR", raising=False)
+    good = tmp_path / "good.xml"
+    good.write_text(CLEAN_SUB, encoding="utf-8")
+    code, _, err = _run(capsys, "check", good)
+    assert code == 2 and "pass --game" in err
+    code, _, err = _run(capsys, "check", tmp_path / "missing.sub", "--game", tmp_path)
+    assert code == 2 and "Failed to read" in err
+
+
+def test_diff_prints_the_change_graph(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    before = tmp_path / "a.xml"
+    after = tmp_path / "b.sub"
+    before.write_text(CLEAN_SUB, encoding="utf-8")
+    subfile.write_sub(after, edit(CLEAN_SUB, "</Submarine>", '  <Item identifier="lamp" ID="40" rect="5,6,16,16" />\n</Submarine>'))
+    code, out, _ = _run(capsys, "diff", before, after)
+    assert code == 0
+    assert "== Items added ==\n  + lamp@5,6\n" in out
+
+
+def test_channels_and_route(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "diag.sub"
+    subfile.write_sub(path, DIAGONAL_SUB)
+    code, out, _ = _run(capsys, "channels", path)
+    assert code == 0
+    assert out.splitlines() == [
+        "wire #100 (bluewire) length 1118: #1 button.signal_out <-> #2 lamp.toggle",
+        "wire #103 (bluewire) length 141: #3 button.signal_out <-> #4 lamp.toggle",
+        "2 long diagonal wire(s)",
+    ]
+    code, _, err = _run(capsys, "route", path)
+    assert code == 2 and "exists; pass --force" in err
+    out_path = tmp_path / "routed.sub"
+    code, out, _ = _run(capsys, "route", path, "-o", out_path)
+    assert code == 0 and "Rerouted 2 wire(s): #100, #103" in out
+    assert subfile.read_sub_or_xml(out_path) != DIAGONAL_SUB
+    assert _run(capsys, "channels", out_path)[1].endswith("0 long diagonal wire(s)\n")
+    code, _, err = _run(capsys, "route", out_path, "-o", tmp_path / "again.xml")
+    assert code == 2 and "no long diagonal wire" in err

@@ -1,0 +1,57 @@
+"""Each skill folder works alone: copied elsewhere, its scripts run in isolated mode from any folder."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from conftest import SKILLS
+from subfixtures import CLEAN_SUB, PREFABS
+
+
+def _copy(skill: str, tmp_path: Path) -> Path:
+    dest = tmp_path / "copied" / skill
+    shutil.copytree(SKILLS / skill, dest, ignore=shutil.ignore_patterns("__pycache__"))
+    return dest
+
+
+def _run(script: Path, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", str(script), *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def test_sub_edit_runs_alone(tmp_path: Path) -> None:
+    skill = _copy("baro-sub-edit", tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    assert _run(skill / "scripts" / "sub.py", "--help", cwd=elsewhere).returncode == 0
+    (elsewhere / "boat.xml").write_text(CLEAN_SUB, encoding="utf-8")
+    (elsewhere / "prefabs.json").write_text(json.dumps(PREFABS), encoding="utf-8")
+    result = _run(skill / "scripts" / "sub.py", "check", "boat.xml", "--prefabs", "prefabs.json", cwd=elsewhere)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.startswith("OK boat.xml")
+
+
+def test_update_mod_runs_alone(tmp_path: Path) -> None:
+    skill = _copy("baro-update-mod", tmp_path)
+    for name in ("audit.py", "game_version.py"):
+        result = _run(skill / "scripts" / name, "--help", cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+
+
+def test_skill_scripts_import_nothing_from_other_skills() -> None:
+    names = {p.stem for p in SKILLS.glob("*/scripts/*.py")}
+    for path in SKILLS.glob("*/scripts/*.py"):
+        own = {p.stem for p in path.parent.glob("*.py")}
+        text = path.read_text(encoding="utf-8")
+        for other in names - own:
+            assert f"import {other}" not in text and f"from {other} " not in text, (path, other)
