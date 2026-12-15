@@ -876,6 +876,29 @@ def check_steam(plans: list[Plan], exe: Path) -> int:
     return code
 
 
+def stop_repeats(plans: list[Plan]) -> None:
+    """Stop every plan whose mod an earlier plan already covers.
+
+    Two selectors can name one mod (``18`` and ``"Supply Lines"``). Plans are all built before
+    any upload, so both would still read as new and publish two Workshop items.
+    """
+    seen: dict[object, str] = {}
+    for plan in plans:
+        keys: list[object] = []
+        if plan.local is not None:
+            keys.append(("local", plan.local.folder.resolve()))
+        if plan.text is not None:
+            keys.append(("text", plan.text.folder.resolve(), plan.text.prefix))
+        for key in keys:
+            if key in seen:
+                plan.problems.append(
+                    f"same mod as selector {seen[key]!r}: give each mod only once"
+                )
+                break
+        for key in keys:
+            seen.setdefault(key, plan.selector)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the publish command line."""
     layout.use_utf8_output()
@@ -948,6 +971,7 @@ def main(argv: list[str] | None = None) -> int:
         plan_mod(config, sel, mods, game_version, ov, game_is_running=running)
         for sel in args.selectors
     ]
+    stop_repeats(plans)
     for plan in plans:
         print("\n".join(format_plan(plan)))
     if args.only_check_steam:

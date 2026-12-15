@@ -720,6 +720,28 @@ def test_duplicate_selectors_are_refused(desk: Desk) -> None:
         publish.main(["14", "14", "--config", str(desk.config_path)])
 
 
+@pytest.mark.parametrize("second", ["supply lines", "18 Supply Lines"])
+def test_number_and_name_for_one_mod_publish_once(
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    second: str,
+) -> None:
+    _new_mod(desk)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[str] = []
+
+    def fake_publish(plan: Any, exe: Path, now: Any) -> bool:
+        calls.append(plan.selector)
+        return True
+
+    monkeypatch.setattr(publish, "publish_one", fake_publish)
+    code = publish.main(["18", second, "--yes", "--config", str(desk.config_path)])
+    assert code == 1
+    assert len(calls) == 1
+    assert "same mod as selector '18'" in capsys.readouterr().out
+
+
 def test_yes_rechecks_the_game_before_each_upload(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
