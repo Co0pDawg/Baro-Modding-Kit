@@ -134,7 +134,9 @@ def test_status_lists_collection_items_and_missing_own_mods(
     assert "102  Mod B (ModB)" in captured.out
     assert "103" not in captured.out
     assert "skipped invalid steamworkshopid 'not-an-id'" in captured.err
-    assert "could not read item 104 (Gone Mod): k_EResultFileNotFound" in captured.err
+    assert "Could not read (1):\n  104  Gone Mod (GoneMod): k_EResultFileNotFound" in (
+        captured.out
+    )
 
 
 def test_status_reports_nothing_missing_when_all_own_mods_are_in_collection(
@@ -692,3 +694,316 @@ def test_collection_cli_standalone_and_utf8_output(tmp_path: Path) -> None:
     )
     assert err.returncode == 2
     assert "なし.json" in err.stderr.decode("utf-8")
+
+
+def test_status_lists_an_id_steam_did_not_return_and_never_says_none(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    desk.mod("ModA", "Mod A", "1.0.0", "101")
+    desk.mod("Lost", "Lost Mod", "1.0.0", "105")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: _check_payload(
+            children=[101], items=[_mod_item(101, "Mod A", owned=True)]
+        ),
+    )
+
+    code = collection.main(["status", "--config", str(desk.config_path)])
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "Not in collection: none" not in out
+    assert "Not in collection: unknown for 1 unread mod(s)" in out
+    assert "Could not read (1):\n  105  Lost Mod (Lost): not returned by Steam" in out
+
+
+def test_an_error_result_never_replaces_a_readable_item(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    desk.mod("ModA", "Mod A", "1.0.0", "101")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: _check_payload(
+            children=[],
+            items=[
+                _mod_item(101, "Mod A", owned=True),
+                _mod_item(101, "", owned=False, error="k_EResultFail"),
+            ],
+        ),
+    )
+
+    code = collection.main(["status", "--config", str(desk.config_path)])
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "Not in collection (1):\n  101  Mod A (ModA)" in out
+    assert "Could not read" not in out
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_sync_adds_what_it_could_read_and_exits_1_for_unread_mods(
+    apply: bool,
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    desk.mod("ModB", "Mod B", "1.0.0", "102")
+    desk.mod("Gone", "Gone Mod", "1.0.0", "104")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[list[str]] = []
+
+    def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args)
+        if args[0] == "check":
+            return _check_payload(
+                children=[],
+                items=[
+                    _mod_item(102, "Mod B", owned=True),
+                    _mod_item(104, "", owned=False, error="k_EResultFileNotFound"),
+                ],
+            )
+        return {"ok": True, "added": ["102"], "alreadyIn": []}
+
+    monkeypatch.setattr(publish, "run_uploader", fake_uploader)
+
+    argv = ["sync", "--config", str(desk.config_path)]
+    code = collection.main([*argv, "--yes"] if apply else argv)
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "Could not read (1):\n    104  Gone Mod (Gone): k_EResultFileNotFound" in out
+    if apply:
+        assert calls[-1][:5] == ["collection", "--id", COLLECTION_ID, "--add", "102"]
+        assert "added (1): 102" in out
+        assert "1 mod(s) could not be read (listed above)" in out
+    else:
+        assert [c[0] for c in calls] == ["check"]
+        assert (
+            "dry run: would add 1 item(s); add --yes to apply; 1 mod(s) could not"
+            in out
+        )
+
+
+def test_sync_says_nothing_among_readable_mods_when_some_are_unread(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    desk.mod("Lost", "Lost Mod", "1.0.0", "105")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    monkeypatch.setattr(
+        publish, "run_uploader", lambda exe, args: _check_payload(children=[], items=[])
+    )
+
+    code = collection.main(["sync", "--yes", "--config", str(desk.config_path)])
+    out = capsys.readouterr().out
+
+    assert code == 1
+    assert "to add:        nothing among the mods that could be read" in out
+    assert "105  Lost Mod (Lost): not returned by Steam" in out
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"ok": True, "steamId": "1", "item": {"id": int(COLLECTION_ID)}},
+        _check_payload(children=[], items=[]),
+    ],
+    ids=["no-items", "no-isCollection"],
+)
+def test_an_old_uploader_build_says_rebuild_not_collection_id(
+    payload: dict[str, Any],
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if "items" in payload:
+        del payload["items"][0]["isCollection"]
+    desk.set_collection(COLLECTION_ID)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    monkeypatch.setattr(publish, "run_uploader", lambda exe, args: payload)
+
+    code = collection.main(["status", "--config", str(desk.config_path)])
+    err = capsys.readouterr().err
+
+    assert code == 1
+    assert "the uploader build is older than the scripts: rebuild it with" in err
+    assert "dotnet build -c Release" in err
+    assert "collectionId" not in err
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {"ok": False, "error": "Steam API init failed"},
+            "check failed: Steam API init failed",
+        ),
+        (
+            {"ok": True, "steamId": "1", "item": None, "items": []},
+            f"cannot read collection {COLLECTION_ID}: not returned by Steam",
+        ),
+        (
+            {
+                "ok": True,
+                "steamId": "1",
+                "item": None,
+                "items": [{"id": int(COLLECTION_ID), "error": "k_EResultFileNotFound"}],
+            },
+            f"cannot read collection {COLLECTION_ID}: k_EResultFileNotFound",
+        ),
+    ],
+    ids=["check-failed", "not-returned", "error-item"],
+)
+@pytest.mark.parametrize("command", [["status"], ["sync", "--yes"]])
+def test_collection_read_errors_exit_1_with_the_reason(
+    command: list[str],
+    payload: dict[str, Any],
+    expected: str,
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[str] = []
+
+    def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        return payload
+
+    monkeypatch.setattr(publish, "run_uploader", fake_uploader)
+
+    code = collection.main([*command, "--config", str(desk.config_path)])
+
+    assert code == 1
+    assert calls == ["check"]
+    assert f"error: {expected}" in capsys.readouterr().err
+
+
+def test_an_uploader_that_will_not_launch_is_a_clean_error(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.set_collection(COLLECTION_ID)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+
+    def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(publish, "run_uploader", fake_uploader)
+
+    code = collection.main(["status", "--config", str(desk.config_path)])
+
+    assert code == 1
+    assert "error: cannot run the uploader" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "steam_text",
+    [
+        "Line 1\nLine 2",
+        "Line 1  \r\nLine 2\t\r\n\r\n",
+        "\nLine 1\nLine 2\n\n",
+    ],
+)
+def test_description_compare_ignores_trailing_whitespace_and_outer_blank_lines(
+    steam_text: str,
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    desc_file = desk.root / "collection.txt"
+    desc_file.write_bytes(b"Line 1 \r\nLine 2\r\n")
+    desk.set_collection(COLLECTION_ID, desc_file)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: _check_payload(children=[], items=[], description=steam_text),
+    )
+
+    code = collection.main(["sync", "--description", "--config", str(desk.config_path)])
+
+    assert code == 0
+    assert f"matches {desc_file}" in capsys.readouterr().out
+
+
+def test_description_compare_still_sees_a_changed_line(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desc_file = desk.root / "collection.txt"
+    desc_file.write_bytes(b"Line 1\r\nLine 2\r\n")
+    desk.set_collection(COLLECTION_ID, desc_file)
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    monkeypatch.setattr(
+        publish,
+        "run_uploader",
+        lambda exe, args: _check_payload(
+            children=[], items=[], description="Line 1\n\nLine 2\n"
+        ),
+    )
+
+    code = collection.main(["sync", "--description", "--config", str(desk.config_path)])
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert "differs from" in out
+    assert "will update" in out
+    assert "dry run: would update description; add --yes to apply" in out
+
+
+def test_sync_yes_description_only_sends_one_update_without_add(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_text = desk.root / "config-text.txt"
+    config_text.write_bytes(b"From config.\r\n")
+    override = desk.root / "override.txt"
+    override.write_bytes(b"From the option.\r\n")
+    desk.set_collection(COLLECTION_ID, config_text)
+    desk.mod("ModA", "Mod A", "1.0.0", "101")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[list[str]] = []
+
+    def fake_uploader(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args)
+        if args[0] == "check":
+            return _check_payload(
+                children=[101],
+                items=[_mod_item(101, "Mod A", owned=True)],
+                description="From config.\n",
+            )
+        return {"ok": True, "added": [], "alreadyIn": [], "descriptionUpdated": True}
+
+    monkeypatch.setattr(publish, "run_uploader", fake_uploader)
+
+    code = collection.main(
+        [
+            "sync",
+            "--yes",
+            "--description",
+            "--description-file",
+            str(override),
+            "--config",
+            str(desk.config_path),
+        ]
+    )
+    out = capsys.readouterr().out
+
+    assert code == 0
+    assert calls[1] == [
+        "collection",
+        "--id",
+        COLLECTION_ID,
+        "--description-file",
+        str(override.resolve()),
+        "--timeout-minutes",
+        "60",
+    ]
+    assert len(calls) == 2
+    assert f"description updated from {override.resolve()}" in out

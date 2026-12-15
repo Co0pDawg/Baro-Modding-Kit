@@ -50,8 +50,17 @@ class LayoutError(Exception):
 
 
 def is_workshop_id(value: str) -> bool:
-    """Return True when value is a positive 64-bit unsigned Workshop item id string."""
-    return value.isascii() and value.isdigit() and 0 < int(value) < (1 << 64)
+    """Return True when value is a positive 64-bit unsigned Workshop item id string.
+
+    Leading zeros are refused, as the uploader refuses them.
+    """
+    return (
+        value.isascii()
+        and value.isdigit()
+        and len(value) <= 20
+        and not value.startswith("0")
+        and int(value) < (1 << 64)
+    )
 
 
 def default_config_path() -> Path:

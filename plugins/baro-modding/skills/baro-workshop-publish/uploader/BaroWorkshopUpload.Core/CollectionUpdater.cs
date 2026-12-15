@@ -6,6 +6,9 @@ namespace BaroWorkshopUpload.Core;
 /// <summary>Steam-free check flow; Steam is reached only through <see cref="IWorkshopClient"/>.</summary>
 public static class Checker
 {
+    /// <summary>The error of an item Steam did not return.</summary>
+    public const string NotReturned = "not returned by Steam";
+
     /// <summary>Queries zero, one, or many Workshop items and returns a single <see cref="CheckOutcome"/>.</summary>
     public static CheckOutcome Run(CheckCommand command, Func<IWorkshopClient> connect, TextWriter log)
     {
@@ -16,6 +19,11 @@ public static class Checker
         ulong user = client.UserSteamId;
         log.WriteLine($"Steam API started as Barotrauma; user {user}");
         IReadOnlyList<ItemInfo> items = command.ItemIds.Count > 0 ? client.QueryItems(command.ItemIds) : [];
+        if (command.ItemIds.Count > 1)
+        {
+            items = InRequestedOrder(command.ItemIds, items);
+        }
+
         foreach (ItemInfo info in items)
         {
             if (info.Error is not null)
@@ -35,6 +43,24 @@ public static class Checker
         ItemInfo? single = items.Count == 1 ? items[0] : null;
         return new CheckOutcome(true, user.ToString(CultureInfo.InvariantCulture), single, items);
     }
+
+    /// <summary>
+    /// One item per requested id, keyed by the id Steam returned: an id Steam did not return becomes
+    /// an error item, and an error result never replaces a readable one for the same id.
+    /// </summary>
+    private static List<ItemInfo> InRequestedOrder(IReadOnlyList<ulong> requested, IReadOnlyList<ItemInfo> returned)
+    {
+        Dictionary<ulong, ItemInfo> byId = [];
+        foreach (ItemInfo item in returned)
+        {
+            if (!byId.TryGetValue(item.Id, out ItemInfo? seen) || (seen.Error is not null && item.Error is null))
+            {
+                byId[item.Id] = item;
+            }
+        }
+
+        return [.. requested.Select(id => byId.TryGetValue(id, out ItemInfo? item) ? item : ItemInfo.ErrorItem(id, NotReturned))];
+    }
 }
 
 /// <summary>Steam-free collection update flow; Steam is reached only through <see cref="IWorkshopClient"/>.</summary>
@@ -50,40 +76,42 @@ public static class CollectionUpdater
         ArgumentNullException.ThrowIfNull(connect);
         ArgumentNullException.ThrowIfNull(log);
 
+        List<string> added = [];
+        List<string> alreadyIn = [];
+        bool descriptionUpdated = false;
+
+        CollectionOutcome Fail(string error)
+        {
+            log.WriteLine($"error: {error}");
+            return new CollectionOutcome(false, added, alreadyIn, descriptionUpdated, error);
+        }
+
         if (command.AddIds.Contains(command.CollectionId))
         {
-            string error = $"cannot add collection {command.CollectionId} to itself";
-            log.WriteLine($"error: {error}");
-            return new CollectionOutcome(false, [], [], false, error);
+            return Fail($"cannot add collection {command.CollectionId} to itself");
         }
 
         string? description = null;
         if (command.DescriptionFile is not null)
         {
-            string? textError = PublishJob.ValidateTextFile(
-                command.DescriptionFile,
-                "descriptionFile",
-                PublishJob.MaxDescriptionBytes);
-            if (textError is not null)
-            {
-                log.WriteLine($"error: {textError}");
-                return new CollectionOutcome(false, [], [], false, textError);
-            }
-
             try
             {
+                string? textError = PublishJob.ValidateTextFile(
+                    command.DescriptionFile,
+                    "descriptionFile",
+                    PublishJob.MaxDescriptionBytes);
+                if (textError is not null)
+                {
+                    return Fail(textError);
+                }
+
                 description = PublishJob.ReadText(command.DescriptionFile);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException)
             {
-                log.WriteLine($"error: {ex.Message}");
-                return new CollectionOutcome(false, [], [], false, ex.Message);
+                return Fail($"cannot read descriptionFile {command.DescriptionFile}: {ex.Message}");
             }
         }
-
-        List<string> added = [];
-        List<string> alreadyIn = [];
-        bool descriptionUpdated = false;
 
         try
         {
@@ -91,31 +119,23 @@ public static class CollectionUpdater
             IReadOnlyList<ItemInfo> queried = client.QueryItems([command.CollectionId]);
             if (queried.Count == 0)
             {
-                string error = $"collection {command.CollectionId} was not found";
-                log.WriteLine($"error: {error}");
-                return new CollectionOutcome(false, added, alreadyIn, descriptionUpdated, error);
+                return Fail($"collection {command.CollectionId} was not found");
             }
 
             ItemInfo collection = queried[0];
             if (collection.Error is not null)
             {
-                string error = $"Item {command.CollectionId}: {collection.Error}.";
-                log.WriteLine($"error: {error}");
-                return new CollectionOutcome(false, added, alreadyIn, descriptionUpdated, error);
+                return Fail($"Item {command.CollectionId}: {collection.Error}.");
             }
 
             if (!collection.OwnedByUser)
             {
-                string error = $"collection {command.CollectionId} does not belong to the logged-in Steam account";
-                log.WriteLine($"error: {error}");
-                return new CollectionOutcome(false, added, alreadyIn, descriptionUpdated, error);
+                return Fail($"collection {command.CollectionId} does not belong to the logged-in Steam account");
             }
 
             if (!collection.IsCollection)
             {
-                string error = $"item {command.CollectionId} ('{collection.Title}') is not a Workshop collection";
-                log.WriteLine($"error: {error}");
-                return new CollectionOutcome(false, added, alreadyIn, descriptionUpdated, error);
+                return Fail($"item {command.CollectionId} ('{collection.Title}') is not a Workshop collection");
             }
 
             HashSet<ulong> existing = [.. collection.Children];
@@ -148,9 +168,7 @@ public static class CollectionUpdater
                 SubmitOutcome submitted = update.Submit(null);
                 if (!submitted.Ok)
                 {
-                    string error = $"SubmitItemUpdate failed: {submitted.Result}";
-                    log.WriteLine($"error: {error}");
-                    return new CollectionOutcome(false, added, alreadyIn, false, error);
+                    return Fail($"SubmitItemUpdate failed: {submitted.Result}");
                 }
 
                 descriptionUpdated = true;
@@ -161,8 +179,7 @@ public static class CollectionUpdater
         }
         catch (Exception ex) when (ex is WorkshopException or TimeoutException or IOException or UnauthorizedAccessException or FormatException or DecoderFallbackException)
         {
-            log.WriteLine($"error: {ex.Message}");
-            return new CollectionOutcome(false, added, alreadyIn, descriptionUpdated, ex.Message);
+            return Fail(ex.Message);
         }
     }
 

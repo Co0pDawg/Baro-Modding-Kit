@@ -30,6 +30,20 @@ public sealed class ItemInfo
     public bool IsCollection { get; init; }
 
     public string? Error { get; init; }
+
+    /// <summary>An item Steam could not read: only its id and the error are set.</summary>
+    public static ItemInfo ErrorItem(ulong id, string error) => new()
+    {
+        Id = id,
+        Title = "",
+        Tags = [],
+        Visibility = "",
+        TimeUpdated = DateTimeOffset.UnixEpoch,
+        AdditionalPreviews = 0,
+        Metadata = "",
+        OwnedByUser = false,
+        Error = error,
+    };
 }
 
 /// <summary>The JSON result of a successful check command.</summary>
@@ -299,7 +313,7 @@ public static class CommandLine
     }
 
     private static bool TryParseWorkshopId(string text, out ulong id)
-        => ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out id) && id != 0;
+        => ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out id) && id != 0 && text[0] != '0';
 
     private static bool TryParseTimeout(string text, out TimeSpan timeout)
     {

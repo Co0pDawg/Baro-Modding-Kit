@@ -94,10 +94,25 @@ internal sealed class SteamWorkshop : IWorkshopClient
 
                 for (uint i = 0; i < done.m_unNumResultsReturned; i++)
                 {
-                    Require(SteamUGC.GetQueryUGCResult(query, i, out SteamUGCDetails_t details), "GetQueryUGCResult");
-                    ulong id = details.m_nPublishedFileId.m_PublishedFileId != 0
-                        ? details.m_nPublishedFileId.m_PublishedFileId
-                        : (i < (uint)count ? itemIds[offset + (int)i] : 0);
+                    // In multi mode a result that cannot be read or carries no id is skipped: its
+                    // requested id then comes back as "not returned by Steam" (Checker.Run).
+                    bool read = SteamUGC.GetQueryUGCResult(query, i, out SteamUGCDetails_t details);
+                    if (single)
+                    {
+                        Require(read, "GetQueryUGCResult");
+                    }
+
+                    ulong id = details.m_nPublishedFileId.m_PublishedFileId;
+                    if (id == 0 && single)
+                    {
+                        id = itemIds[0];
+                    }
+
+                    if (!read || id == 0)
+                    {
+                        continue;
+                    }
+
                     if (details.m_eResult != EResult.k_EResultOK)
                     {
                         if (single)
@@ -105,18 +120,7 @@ internal sealed class SteamWorkshop : IWorkshopClient
                             throw new WorkshopException($"Item {id}: {details.m_eResult}.", details.m_eResult.ToString());
                         }
 
-                        results.Add(new ItemInfo
-                        {
-                            Id = id,
-                            Title = "",
-                            Tags = [],
-                            Visibility = "",
-                            TimeUpdated = DateTimeOffset.UnixEpoch,
-                            AdditionalPreviews = 0,
-                            Metadata = "",
-                            OwnedByUser = false,
-                            Error = details.m_eResult.ToString(),
-                        });
+                        results.Add(ItemInfo.ErrorItem(id, details.m_eResult.ToString()));
                         continue;
                     }
 

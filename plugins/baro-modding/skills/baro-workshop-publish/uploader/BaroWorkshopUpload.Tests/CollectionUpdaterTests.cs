@@ -71,6 +71,63 @@ public sealed class CollectionUpdaterTests : IDisposable
     }
 
     [Fact]
+    public void CheckerRun_IdNotReturnedBySteam_BecomesErrorItemInRequestedOrder()
+    {
+        ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, isCollection: true);
+        ItemInfo modA = MakeItem(10UL, "Mod A", owned: true);
+        FakeClient fake = new(collection, modA);
+        using StringWriter log = new();
+
+        CheckOutcome outcome = Checker.Run(new CheckCommand([CollectionId, 1UL, 10UL], TimeSpan.FromMinutes(1)), () => fake, log);
+
+        Assert.True(outcome.Ok);
+        Assert.Equal([CollectionId, 1UL, 10UL], [.. outcome.Items.Select(i => i.Id)]);
+        Assert.Equal(Checker.NotReturned, outcome.Items[1].Error);
+        Assert.Null(outcome.Items[2].Error);
+        Assert.Contains("item 1: error not returned by Steam", log.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CheckerRun_ErrorResultForReadableId_KeepsReadableItem()
+    {
+        ItemInfo modA = MakeItem(10UL, "Mod A", owned: true);
+        ItemInfo modAError = MakeItem(10UL, "", owned: false, error: "k_EResultFail");
+        ItemInfo modB = MakeItem(20UL, "Mod B", owned: true);
+        FakeClient fake = new(modA, modB) { ExtraResults = [modAError] };
+        using StringWriter log = new();
+
+        CheckOutcome outcome = Checker.Run(new CheckCommand([10UL, 20UL], TimeSpan.FromMinutes(1)), () => fake, log);
+
+        Assert.Equal(2, outcome.Items.Count);
+        Assert.Equal("Mod A", outcome.Items[0].Title);
+        Assert.Null(outcome.Items[0].Error);
+    }
+
+    [Fact]
+    public void CollectionRun_LockedDescriptionFile_ReturnsErrorWithoutConnecting()
+    {
+        string descPath = Path.Combine(root, "locked.txt");
+        File.WriteAllText(descPath, "Locked text.");
+        bool connected = false;
+        using StringWriter log = new();
+        CollectionCommand command = new(CollectionId, [20UL], descPath, TimeSpan.FromMinutes(1));
+        using FileStream locker = new(descPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+        CollectionOutcome outcome = CollectionUpdater.Run(
+            command,
+            () =>
+            {
+                connected = true;
+                return new FakeClient();
+            },
+            log);
+
+        Assert.False(outcome.Ok);
+        Assert.False(connected);
+        Assert.StartsWith($"cannot read descriptionFile {descPath}: ", outcome.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void CollectionRun_AddsMissingAndSkipsExisting_DoesNotStartUpdateWithoutDescription()
     {
         ItemInfo collection = MakeItem(CollectionId, "Collection", owned: true, children: [10UL, 20UL], isCollection: true);
@@ -367,6 +424,8 @@ public sealed class CollectionUpdaterTests : IDisposable
 
         public ulong? FailAddFor { get; init; }
 
+        public IReadOnlyList<ItemInfo> ExtraResults { get; init; } = [];
+
         public SubmitOutcome SubmitResult { get; init; } = new(true, "k_EResultOK", false);
 
         public string? Description { get; private set; }
@@ -387,7 +446,7 @@ public sealed class CollectionUpdaterTests : IDisposable
                 }
             }
 
-            return found;
+            return [.. found, .. ExtraResults];
         }
 
         public (ulong Id, bool NeedsLegalAgreement) CreateItem() => throw new NotSupportedException();

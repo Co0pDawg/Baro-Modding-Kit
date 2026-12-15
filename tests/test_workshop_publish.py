@@ -1619,17 +1619,16 @@ def test_publish_one_new_item_adds_to_configured_collection(
         plan, desk.root / "fake.exe", datetime(2026, 12, 15, 12, 0)
     )
     out = capsys.readouterr().out
-    assert calls == [
-        calls[0],
-        [
-            "collection",
-            "--id",
-            "3853003996",
-            "--add",
-            "42",
-            "--timeout-minutes",
-            "60",
-        ],
+    assert len(calls) == 2
+    assert calls[0][0] == "publish"
+    assert calls[1] == [
+        "collection",
+        "--id",
+        "3853003996",
+        "--add",
+        "42",
+        "--timeout-minutes",
+        "60",
     ]
     assert "collection: added to 3853003996" in out
 
@@ -1791,17 +1790,17 @@ def test_publish_one_non_public_new_item_does_not_join_collection(
     ) in capsys.readouterr().out
 
 
-def _collection_check(title: str, *, is_collection: bool) -> dict[str, Any]:
-    return {
-        "ok": True,
-        "item": {
-            "id": 3853003996,
-            "title": title,
-            "ownedByUser": True,
-            "isCollection": is_collection,
-            "error": None,
-        },
+def _collection_check(
+    title: str, *, is_collection: bool, owned: bool = True, error: str | None = None
+) -> dict[str, Any]:
+    item = {
+        "id": 3853003996,
+        "title": title,
+        "ownedByUser": owned,
+        "isCollection": is_collection,
+        "error": error,
     }
+    return {"ok": True, "item": item, "items": [item]}
 
 
 def test_main_dry_run_shows_the_collection_title(
@@ -1850,3 +1849,233 @@ def test_main_refuses_a_collection_id_that_is_not_a_collection(
         "run collection.py sync --yes to add it"
     ) in out
     assert f"published: {publish.ITEM_URL.format('42')}" in out
+
+
+def test_publish_one_reports_an_add_result_that_names_neither_list(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _new_mod(desk)
+    desk.set_collection("3853003996")
+    plan = _plan(desk, "18")
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        if args[0] == "publish":
+            return {"ok": True, "workshopId": "42", "created": True}
+        return {"ok": True, "added": ["7"], "alreadyIn": []}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
+    out = capsys.readouterr().out
+    assert "collection: added" not in out
+    assert "collection: FAILED (the uploader did not report 42 as added: " in out
+    assert "); run collection.py sync --yes to add it" in out
+
+
+@pytest.mark.parametrize(
+    ("check", "visibility", "expected"),
+    [
+        (
+            {"ok": True, "item": {"ownedByUser": True, "visibility": "public"}},
+            None,
+            "collection: added to 3853003996",
+        ),
+        (
+            {"ok": False, "error": "k_EResultFileNotFound"},
+            None,
+            "collection: not added to 3853003996: the item is of unknown visibility",
+        ),
+        (
+            {"ok": True, "item": {"ownedByUser": True, "visibility": "friends"}},
+            None,
+            "collection: not added to 3853003996: the item is friends",
+        ),
+    ],
+    ids=["live-public", "unreadable", "live-friends"],
+)
+def test_pending_retry_without_visibility_joins_only_when_steam_says_public(
+    check: dict[str, Any],
+    visibility: str | None,
+    expected: str,
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _update_mod(desk)
+    desk.set_collection("3853003996")
+    screens.record_published(
+        desk.shots / "14 Assigned Suits",
+        "3855798324",
+        [],
+        datetime(2026, 12, 15),
+        pending=True,
+    )
+    plan = _plan(desk, "14", publish.Overrides(visibility=visibility))
+    assert plan.pending and plan.visibility is None
+    calls: list[str] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        if args[0] == "check":
+            return check
+        if args[0] == "publish":
+            return {"ok": True, "workshopId": "3855798324"}
+        return {"ok": True, "added": ["3855798324"], "alreadyIn": []}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.publish_one(plan, desk.root / "fake.exe", datetime(2026, 12, 15))
+    assert expected in capsys.readouterr().out
+    joined = calls[-1] == "collection"
+    assert joined == expected.startswith("collection: added")
+
+
+def _raise_os_error(exe: Path, args: list[str]) -> dict[str, Any]:
+    raise PermissionError(13, "Access is denied")
+
+
+@pytest.mark.parametrize(
+    ("check", "plan_line", "verb_called"),
+    [
+        (
+            {"ok": False, "error": "Steam API init failed"},
+            "will add to 3853003996; could not check the collection (Steam API init failed)",
+            True,
+        ),
+        (
+            _raise_os_error,
+            "will add to 3853003996; could not check the collection ([Errno 13] Access is denied)",
+            True,
+        ),
+        (
+            {"ok": True, "item": {"id": 3853003996, "title": "Mods"}},
+            (
+                "will add to 3853003996; could not check the collection "
+                "(the uploader build is older than the scripts: rebuild it with dotnet build"
+            ),
+            True,
+        ),
+        (
+            {"ok": True, "item": {"id": 3853003996, "title": "Mods"}, "items": []},
+            (
+                "will add to 3853003996 'Mods'; could not check the collection "
+                "(the uploader build is older than the scripts: rebuild it with dotnet build"
+            ),
+            True,
+        ),
+        (
+            {"ok": False, "error": "Item 3853003996: k_EResultFileNotFound."},
+            (
+                "will NOT add to 3853003996: Steam reports an error for it "
+                "(Item 3853003996: k_EResultFileNotFound.)"
+            ),
+            False,
+        ),
+        (
+            _collection_check("", is_collection=False, error="k_EResultAccessDenied"),
+            "will NOT add to 3853003996: Steam reports an error for it (k_EResultAccessDenied)",
+            False,
+        ),
+        (
+            _collection_check("Theirs", is_collection=True, owned=False),
+            "will NOT add to 3853003996: 'Theirs' does not belong to the logged-in Steam account",
+            False,
+        ),
+    ],
+    ids=[
+        "check-failed",
+        "os-error",
+        "old-build-no-items",
+        "old-build-no-isCollection",
+        "item-error-result",
+        "item-error-field",
+        "not-owned",
+    ],
+)
+def test_main_collection_read_blocks_only_config_problems(
+    check: Any,
+    plan_line: str,
+    verb_called: bool,
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _new_mod(desk)
+    desk.set_collection("3853003996")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[str] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args[0])
+        if args[0] == "check":
+            return check(exe, args) if callable(check) else check
+        if args[0] == "publish":
+            return {"ok": True, "workshopId": "42", "created": True}
+        return {"ok": False, "error": "Item 3853003996: k_EResultTimeout."}
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.main(["18", "--yes", "--config", str(desk.config_path)]) == 0
+    out = capsys.readouterr().out
+    assert f"collection:   {plan_line}" in out
+    assert ("collection" in calls) == verb_called
+    retry = "run collection.py sync --yes to add it"
+    if verb_called:
+        assert "fix collectionId" not in out
+        assert "collection: FAILED (could not check the collection (" in out
+        assert f"); Item 3853003996: k_EResultTimeout.); {retry}" in out
+    else:
+        assert f"); fix collectionId, then {retry}" in out
+    assert f"published: {publish.ITEM_URL.format('42')}" in out
+
+
+def test_main_does_not_read_the_collection_for_an_update_only_plan(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _update_mod(desk)
+    desk.set_collection("3853003996")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[list[str]] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args)
+        return _collection_check("Mods", is_collection=True)
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.main(["14", "--config", str(desk.config_path)]) == 0
+    assert calls == []
+    assert "collection:" not in capsys.readouterr().out
+
+
+def test_main_does_not_read_the_collection_while_the_game_runs(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _new_mod(desk)
+    desk.set_collection("3853003996")
+    monkeypatch.setattr(publish, "game_running", lambda: True)
+    calls: list[list[str]] = []
+
+    def fake(exe: Path, args: list[str]) -> dict[str, Any]:
+        calls.append(args)
+        return _collection_check("Mods", is_collection=True)
+
+    monkeypatch.setattr(publish, "run_uploader", fake)
+    assert publish.main(["18", "--config", str(desk.config_path)]) == 1
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("value", "ok"),
+    [
+        ("3853003996", True),
+        ("1", True),
+        ("18446744073709551615", True),
+        ("0", False),
+        ("0123", False),
+        ("18446744073709551616", False),
+        ("1" * 21, False),
+        ("9" * 5000, False),
+        ("", False),
+    ],
+)
+def test_is_workshop_id_refuses_leading_zeros_and_overlong_ids(
+    value: str, ok: bool
+) -> None:
+    assert layout.is_workshop_id(value) is ok

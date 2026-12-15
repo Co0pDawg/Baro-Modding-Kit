@@ -12,7 +12,8 @@ be overridden with `--collection ID` and `--description-file FILE`. Refuses whil
 running.
 
 Usage: python -I collection.py [options] status|sync ...
-Exit codes: 0 OK, 1 Steam, ownership, validation or game-running failure, 2 usage or config error.
+Exit codes: 0 OK, 1 Steam, ownership, validation or game-running failure (or, for sync, a LocalMods
+item Steam could not read), 2 usage or config error.
 """
 
 from __future__ import annotations
@@ -30,14 +31,21 @@ if _SCRIPTS not in sys.path:
 import layout
 import publish
 
+NOT_RETURNED = "not returned by Steam"
+
 
 class CollectionError(Exception):
     """A Steam or collection lookup problem that stops the command."""
 
 
-def normalize_newlines(text: str) -> str:
-    """Normalize CRLF and CR line endings to LF for text comparison."""
-    return text.replace("\r\n", "\n").replace("\r", "\n")
+def normalize_description(text: str) -> str:
+    """Return text as compared with Steam's copy.
+
+    Line endings become LF, trailing whitespace is dropped from every line, and blank lines
+    at the start and end are dropped.
+    """
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(line.rstrip() for line in lines).strip("\n")
 
 
 def read_description_file(path: Path) -> tuple[str | None, int, str | None]:
@@ -95,32 +103,42 @@ def query_collection_and_mods(
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Run one read-only uploader check for the collection and every LocalMods workshop id.
 
-    Returns (collection_item, items_by_id). Raises CollectionError on failure.
+    Returns (collection_item, items_by_id). Every requested id is in items_by_id: one Steam did
+    not return becomes an error item, and an error result never replaces a readable one.
+    Raises CollectionError on failure.
     """
     timeout_arg = f"{timeout_minutes:g}"
-    args = ["check", "--item", collection_id]
+    requested = [collection_id]
     for mod in mods:
         if mod.workshop_id is not None:
-            args += ["--item", mod.workshop_id]
+            requested.append(mod.workshop_id)
+    args = ["check"]
+    for wid in requested:
+        args += ["--item", wid]
     args += ["--timeout-minutes", timeout_arg]
     result = publish.run_uploader(exe, args)
     if not result.get("ok"):
         raise CollectionError(f"check failed: {result.get('error') or result}")
     raw_items = result.get("items")
-    if isinstance(raw_items, list):
-        item_list = [i for i in raw_items if isinstance(i, dict)]
-    elif isinstance(result.get("item"), dict):
-        item_list = [result["item"]]
-    else:
-        item_list = []
-    items_by_id = {str(item["id"]): item for item in item_list if "id" in item}
-    collection_item = items_by_id.get(collection_id)
-    if collection_item is None:
-        raise CollectionError(f"collection {collection_id} was not returned by Steam")
+    if not isinstance(raw_items, list):
+        raise CollectionError(publish.STALE_UPLOADER)
+    items_by_id: dict[str, dict[str, Any]] = {}
+    for item in raw_items:
+        if not isinstance(item, dict) or "id" not in item:
+            continue
+        key = str(item["id"])
+        seen = items_by_id.get(key)
+        if seen is None or (seen.get("error") and not item.get("error")):
+            items_by_id[key] = item
+    for wid in requested:
+        items_by_id.setdefault(wid, {"id": wid, "error": NOT_RETURNED})
+    collection_item = items_by_id[collection_id]
     if collection_item.get("error"):
         raise CollectionError(
             f"cannot read collection {collection_id}: {collection_item['error']}"
         )
+    if "isCollection" not in collection_item:
+        raise CollectionError(publish.STALE_UPLOADER)
     if collection_item.get("isCollection") is not True:
         raise CollectionError(
             f"item {collection_id} ('{collection_item.get('title') or ''}') is not a "
@@ -140,20 +158,20 @@ def collection_children(collection_item: Mapping[str, Any]) -> list[str]:
 def own_published_mods(
     mods: Sequence[layout.LocalMod],
     items_by_id: Mapping[str, Mapping[str, Any]],
-) -> list[layout.LocalMod]:
-    """Return LocalMods whose Steam check reports ownedByUser is True and visibility public."""
+) -> tuple[list[layout.LocalMod], list[tuple[layout.LocalMod, str]]]:
+    """Split LocalMods into own public mods and mods Steam could not read.
+
+    Returns (owned, unread): owned are those whose Steam check reports ownedByUser True and
+    visibility public; unread pairs each mod Steam gave no readable item for with the error.
+    """
     owned: list[layout.LocalMod] = []
+    unread: list[tuple[layout.LocalMod, str]] = []
     for mod in mods:
         if mod.workshop_id is None:
             continue
         item = items_by_id.get(mod.workshop_id)
-        if item is None:
-            continue
-        if item.get("error"):
-            print(
-                f"note: could not read item {mod.workshop_id} ({mod.name}): {item['error']}",
-                file=sys.stderr,
-            )
+        if item is None or item.get("error"):
+            unread.append((mod, str(item.get("error") if item else NOT_RETURNED)))
             continue
         if item.get("ownedByUser") is not True:
             continue
@@ -165,7 +183,13 @@ def own_published_mods(
             )
             continue
         owned.append(mod)
-    return owned
+    return owned, unread
+
+
+def _print_unread(unread: Sequence[tuple[layout.LocalMod, str]], indent: str) -> None:
+    print(f"{indent}Could not read ({len(unread)}):")
+    for mod, error in unread:
+        print(f"{indent}  {mod.workshop_id}  {mod.name} ({mod.folder.name}): {error}")
 
 
 def missing_mods(
@@ -212,7 +236,7 @@ def cmd_status(
         exe, collection_id, mods, timeout_minutes=timeout_minutes
     )
     children = collection_children(collection_item)
-    own = own_published_mods(mods, items_by_id)
+    own, unread = own_published_mods(mods, items_by_id)
     missing = missing_mods(own, children)
     title = str(collection_item.get("title") or "")
     print(f"Collection {collection_id}: {title} ({len(children)} item(s))")
@@ -231,10 +255,17 @@ def cmd_status(
         print(f"Not in collection ({len(missing)}):")
         for mod in missing:
             print(f"  {mod.workshop_id}  {mod.name} ({mod.folder.name})")
+    elif unread:
+        print(
+            f"Not in collection: unknown for {len(unread)} unread mod(s); "
+            f"the {len(own)} own public mod(s) read are all in the collection"
+        )
     else:
         print(
             f"Not in collection: none (all {len(own)} own public mod(s) are in the collection)"
         )
+    if unread:
+        _print_unread(unread, "")
     return 0
 
 
@@ -268,7 +299,7 @@ def cmd_sync(
         return 1
 
     children = collection_children(collection_item)
-    own = own_published_mods(mods, items_by_id)
+    own, unread = own_published_mods(mods, items_by_id)
     missing = missing_mods(own, children)
     desc_path = (
         description_file.resolve()
@@ -282,7 +313,7 @@ def cmd_sync(
     if desc_path is not None:
         local_desc, desc_bytes, desc_error = read_description_file(desc_path)
         if local_desc is not None:
-            desc_differs = normalize_newlines(local_desc) != normalize_newlines(
+            desc_differs = normalize_description(local_desc) != normalize_description(
                 steam_desc
             )
     elif push_description:
@@ -295,8 +326,12 @@ def cmd_sync(
         print(f"  to add ({len(missing)}):")
         for mod in missing:
             print(f"    {mod.workshop_id}  {mod.name} ({mod.folder.name})")
+    elif unread:
+        print("  to add:        nothing among the mods that could be read")
     else:
         print("  to add:        nothing to add")
+    if unread:
+        _print_unread(unread, "  ")
 
     if desc_path is None:
         if desc_error is not None:
@@ -316,6 +351,12 @@ def cmd_sync(
 
     if push_description and desc_error is not None:
         return 1
+    unread_code = 1 if unread else 0
+    unread_note = (
+        f"; {len(unread)} mod(s) could not be read (listed above), so the exit code is 1"
+        if unread
+        else ""
+    )
 
     want_desc = push_description and desc_differs and desc_path is not None
     if not apply:
@@ -325,14 +366,14 @@ def cmd_sync(
         if want_desc:
             parts.append("would update description")
         if parts:
-            print(f"\ndry run: {', '.join(parts)}; add --yes to apply")
+            print(f"\ndry run: {', '.join(parts)}; add --yes to apply{unread_note}")
         else:
-            print("\ndry run: nothing to add; nothing to change")
-        return 0
+            print(f"\ndry run: nothing to add; nothing to change{unread_note}")
+        return unread_code
 
     if not missing and not want_desc:
-        print("\nnothing to add; nothing to change")
-        return 0
+        print(f"\nnothing to add; nothing to change{unread_note}")
+        return unread_code
 
     if publish.game_running():
         print("STOP: Barotrauma is running: close the game before updating Steam")
@@ -364,7 +405,9 @@ def cmd_sync(
     if result.get("descriptionUpdated"):
         print(f"  description updated from {desc_path}")
     print(f"  collection: {publish.ITEM_URL.format(collection_id)}")
-    return 0
+    if unread:
+        print(f"  {len(unread)} mod(s) could not be read (listed above)")
+    return unread_code
 
 
 def _add_shared_options(parser: argparse.ArgumentParser, *, defaults: bool) -> None:
@@ -482,6 +525,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except CollectionError as err:
         print(f"error: {err}", file=sys.stderr)
+        return 1
+    except OSError as err:
+        print(f"error: cannot run the uploader {args.uploader}: {err}", file=sys.stderr)
         return 1
 
 
