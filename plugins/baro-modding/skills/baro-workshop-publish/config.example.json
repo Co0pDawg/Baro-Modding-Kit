@@ -4,5 +4,7 @@
   "textRoot": "C:/Users/<you>/Desktop/Workshop Text",
   "previewRoot": "C:/Users/<you>/Desktop/Workshop Previews",
   "screenshotRoot": "C:/Users/<you>/Desktop/Workshop Screenshots",
-  "steamScreenshots": null
+  "steamScreenshots": null,
+  "collectionId": null,
+  "collectionText": null
 }

@@ -31,7 +31,7 @@ To publish from the command line instead of the game's Publish tab, use the `bar
 3. The game writes a `steamworkshopid` into `filelist.xml`. Commit it. Without it the next upload creates a second Workshop item.
 4. Publish add-ons the same way, and set their Required Items on the Steam page by hand.
 5. Turn off your local copy, subscribe to your own mod, and test that.
-6. Switch to Public.
+6. Switch to Public. If you keep a Workshop collection, run `collection.py sync --yes` (in `baro-workshop-publish`) to add it there.
 
 For each update, raise the mod version, write a change note and add a changelog entry.
 

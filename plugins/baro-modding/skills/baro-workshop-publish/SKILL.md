@@ -1,23 +1,23 @@
 ---
 name: baro-workshop-publish
-description: Publish or update Barotrauma mods on the Steam Workshop from prepared text files, the way the game's Publish tab does (staged copy, title, description, change note, tags, preview, gallery screenshots), and collect in-game screenshots for a mod's Workshop gallery. Use when asked to publish, upload or update a mod on the Workshop, or to add screenshots to a mod's Workshop page.
+description: Publish or update Barotrauma mods on the Steam Workshop from prepared text files, the way the game's Publish tab does (staged copy, title, description, change note, tags, preview, gallery screenshots), collect in-game screenshots for a mod's Workshop gallery, and keep a Workshop collection in sync (adding new mods and syncing items or description). Use when asked to publish, upload or update a mod on the Workshop, add screenshots to a mod's Workshop page, or inspect or sync a Workshop collection.
 ---
 
 # Publishing mods to the Steam Workshop
 
-`scripts/publish.py` turns "publish 10, 14 and 16" into one command. It reads the mod's text files and its LocalMods package, prints exactly what it would send, and uploads only with `--yes`. `scripts/screens.py` collects screenshots for the Workshop gallery. The upload itself is done by `uploader/`, a small .NET program that uses Steamworks.NET; it is the only part that talks to Steam.
+`scripts/publish.py` turns "publish 10, 14 and 16" into one command. It reads the mod's text files and its LocalMods package, prints exactly what it would send, and uploads only with `--yes`. `scripts/screens.py` collects screenshots for the Workshop gallery. `scripts/collection.py` checks and syncs a Workshop collection's items and description. The upload itself is done by `uploader/`, a small .NET program that uses Steamworks.NET; it is the only part that talks to Steam.
 
 Publishing is public and hard to take back. Always run the dry run first and show it to the person. Only run `--yes` when they have read the plan and asked for it. Never pick between candidate files yourself: when the plan says several files fit, ask which one.
 
 ## Setup (once)
 
-1. Copy `config.example.json` to `%APPDATA%\baro-workshop-publish\config.json` and fill in the folders. Personal paths belong there, never in the repo. `steamScreenshots: null` finds Steam's screenshot folder for Barotrauma by itself; when several Steam users have one it takes the most recently changed and says so.
+1. Copy `config.example.json` to `%APPDATA%\baro-workshop-publish\config.json` and fill in the folders. Personal paths belong there, never in the repo. `steamScreenshots: null` finds Steam's screenshot folder for Barotrauma by itself; when several Steam users have one it takes the most recently changed and says so. `collectionId` (Workshop item id string, optional) and `collectionText` (path to the collection description file, optional) enable automatic collection membership for new mods and `scripts/collection.py`.
 2. Build the uploader (needs the .NET 8 SDK and Windows x64):
    ```
    pwsh -NoProfile -File scripts/setup_steamworks.ps1
    dotnet build -c Release uploader/BaroWorkshopUpload.sln
    ```
-   The setup script downloads Steamworks.NET Standalone 2025.165.0, checks its SHA-256 and copies `Steamworks.NET.dll` and `steam_api64.dll` into `uploader/lib` (not committed).
+   The setup script downloads Steamworks.NET Standalone 2025.165.0, checks its SHA-256 and copies `Steamworks.NET.dll` and `steam_api64.dll` into `uploader/lib` (not committed). Run the `dotnet build` line again after every update of the kit: the scripts and the uploader change together, and an old build makes them say `the uploader build is older than the scripts: rebuild it with dotnet build -c Release <path>\BaroWorkshopUpload.sln`.
 3. Python 3.10 or later. Pillow (`python -m pip install pillow`) is optional: without it, a gallery screenshot of 1 MB or more is an error instead of being shrunk.
 
 Steam must be running and logged in as an account that owns Barotrauma. The uploader starts the Steam API as Barotrauma (app 602960) by setting `SteamAppId`/`SteamGameId` for its own process, as the game does, so no `steam_appid.txt` is needed.
@@ -55,6 +55,10 @@ python -I scripts/publish.py 14 --only-check-steam read the item's current title
 python -I scripts/screens.py pull --mod 14 --last 3          the 3 newest F12 screenshots
 python -I scripts/screens.py pull --mod 14 --since "2026-12-15 20:00"
 python -I scripts/screens.py list
+python -I scripts/collection.py status             list collection items and own mods not in it
+python -I scripts/collection.py sync               dry run: what would be added and whether description differs
+python -I scripts/collection.py sync --yes         add missing own mods to the collection
+python -I scripts/collection.py sync --description --yes  also update the collection description from collectionText
 ```
 
 The person can also drop `.png` or `.jpg` files into `<screenshotRoot>/<NN[x] Mod Name>/` (named like the drafts' prefix, package letter included) directly. Every image there that is not yet in `.published.json` is added to the gallery on the next upload; nothing is ever removed from the gallery. Images of 1 MB or more are shrunk to JPEG copies (at most 1920 px wide) in a temporary folder; the originals are never changed. Screenshots never replace the main preview.
@@ -68,11 +72,29 @@ Mirroring the game's Publish tab (Barotrauma 1.15.38.1, `PublishTab.cs`, client 
 1. Copies the LocalMods package to a temporary staging folder, skipping dot-files, dot-folders and `*.tmp` files. Only the staged `filelist.xml` is changed: `name` = title, `modversion`, `gameversion` = the installed game's version (from `Barotrauma.deps.json`); `expectedhash` and `installtime` are removed (an empty hash skips the game's load check; a wrong one is fatal).
 2. New mod: creates the Workshop item, prints its id, and writes its `steamworkshopid` into the LocalMods `filelist.xml` at once, so a failed upload is retried as an update instead of creating a second item. If that write fails, nothing is uploaded. After any failed first upload, publish.py checks the filelist: if the id is there it prints the full retry command; if not, it says to add the id by hand first. It also marks the item as pending in `.published.json`, so the retry goes on even if Steam cannot list the half-made item yet.
 3. Sets title, description (if any), language (english), metadata `gameversion=…;modversion=…`, tags (if given), visibility (new items public like the game, updates unchanged unless `--visibility`), content, preview (if any), and adds gallery images. Then submits with the change note and shows progress.
-4. After success: writes `modversion`, `steamworkshopid` and `gameversion` into the LocalMods `filelist.xml` (other attributes and the file's formatting kept, `expectedhash`/`installtime` dropped as the game does), moves the used description and change note into `done/`, records the gallery images in `.published.json`, and prints the item's link. If one of these steps fails after the upload, the others still run and the mod is reported as failed with the step named. If Steam says the Workshop legal agreement needs accepting, the item stays hidden until it is accepted on that page.
+4. After success: writes `modversion`, `steamworkshopid` and `gameversion` into the LocalMods `filelist.xml` (other attributes and the file's formatting kept, `expectedhash`/`installtime` dropped as the game does), moves the used description and change note into `done/`, records the gallery images in `.published.json`, adds a newly published public item to `collectionId` when configured, and prints the item's link. The collection step never fails the publish: when it fails it prints a `collection: FAILED` line with the command that finishes the job, and the exit code stays as it was. If one of the local after-steps fails after the upload, the others still run and the mod is reported as failed with the step named. If Steam says the Workshop legal agreement needs accepting, the item stays hidden until it is accepted on that page.
 
-It never changes a collection, never publishes to another app, and never removes gallery images.
+It never publishes to another app, never removes items from a collection, and never removes gallery images.
+
+## Collection
+
+Set `collectionId` (Workshop item id string) and optionally `collectionText` (path to a UTF-8 description file) in `config.json`, or pass `collection.py` the `--collection ID` and (for `sync`) `--description-file FILE` options; `publish.py` reads only the config:
+
+- **New mods on publish:** when `collectionId` is set and a new mod is in the plan, publish.py reads the collection first (one read-only `check`, skipped while the game runs). A retry of a failed first upload (marked pending) counts as new; other updates do not touch the collection, so an update that switches a mod to public does not join it: run `collection.py sync --yes` afterwards. The plan shows one of:
+  - `collection: not configured` when `collectionId` is not set;
+  - `collection: will add to <id> '<title>'`, or `collection: will add to <id>` when the collection was not read;
+  - either of those followed by ` if the item is public` for a pending retry without `--visibility`, since only Steam knows the item's visibility then;
+  - either of those followed by `; could not check the collection (<reason>)` when the read failed (a timeout, Steam not running, an old uploader build); the add still runs after the upload and the uploader checks the collection itself;
+  - `collection: will NOT add to <id>: <reason>` when the id is not one to add to: `'<title>' is not a Workshop collection; check collectionId`, `'<title>' does not belong to the logged-in Steam account`, or `Steam reports an error for it (<error>)`;
+  - `collection: will NOT add to <id>: the item is <visibility>; collection.py sync adds it once it is public` for a friends, private or unlisted item.
+
+  After a successful new-item publish, the after-step calls `BaroWorkshopUpload collection --id <collectionId> --add <newId>` and prints `collection: added to <id>` or `collection: already in <id>`. Only public items join: a friends, private or unlisted item prints `collection: not added to <id>: the item is <visibility>; collection.py sync adds it once it is public`. A failure prints `collection: FAILED (<reason>); run collection.py sync --yes to add it`, with `fix collectionId, then ` before `run` when the plan found the id is not one to add to (`rebuild, then ` when the uploader build is older than the scripts), and `could not check the collection (<reason>); ` at the start of the reason when the plan-time read failed. It never fails the publish and leaves the exit code unchanged.
+- **Status (`collection.py status`):** read-only. Queries the collection and every LocalMods `steamworkshopid` in one `check` call, then lists the collection's items and your own public mods (`ownedByUser` true, visibility public) that are not in it. Own mods that are not public are listed on stderr as left out. Mods Steam could not read (an error, or an id Steam did not return) are listed under `Could not read`, and then status never says none are missing.
+- **Sync (`collection.py sync`):** dry run by default. Prints which of your own public mods would be added and whether `collectionText` differs from Steam's current description (line endings, trailing spaces on each line and blank lines at the start and end are ignored). Add `--yes` to apply the additions; add `--description --yes` to also replace the collection's description in a description-only update (`SetItemDescription` + `SubmitItemUpdate`), made with no change note (the expected Steam behavior is that no change-note entry is posted; confirm on first use). Mods Steam could not read are listed under `Could not read`; sync still adds the ones it could read, then exits 1.
+- **Guards:** both commands refuse while Barotrauma is running (same process check as `publish.py`) and refuse unless the target is a Workshop collection (file type Collection, `isCollection` in `check`), so a mod id pasted as `collectionId` is never given dependencies. `sync` also refuses unless the collection's `ownedByUser` is true; `status` only warns when it is false. Sync validates the description file with strict UTF-8 and Steam's 8000-byte limit (CRLF counted), never adds the collection to itself, and skips items already in the collection. Never removes items.
 
 ## Not yet proven
 
 - Uploading while the game is running: refused until someone has tested that the Steam API can run in both at once.
 - The first real upload: do a low-risk update with the person watching, then a new item, then a gallery upload.
+- The `collection` verb's writes (`AddDependency`, the description-only update) have not run through the uploader yet, only through a one-off script; run the first `collection.py sync --yes` with the person watching. After the first `sync --description --yes`, check the collection's Change Notes tab for a new entry and that `collection.py sync` then says the description matches.

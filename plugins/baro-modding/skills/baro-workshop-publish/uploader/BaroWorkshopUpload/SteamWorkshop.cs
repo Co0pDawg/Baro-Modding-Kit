@@ -37,54 +37,143 @@ internal sealed class SteamWorkshop : IWorkshopClient
         return new SteamWorkshop(timeout);
     }
 
-    public static ulong UserSteamId => SteamUser.GetSteamID().m_SteamID;
+    public ulong UserSteamId
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return SteamUser.GetSteamID().m_SteamID;
+        }
+    }
 
-    /// <summary>Reads one Workshop item. Read-only.</summary>
-    public ItemInfo QueryItem(ulong itemId)
+    /// <summary>Reads one or more Workshop items, including long descriptions and children. Read-only.</summary>
+    public IReadOnlyList<ItemInfo> QueryItems(IReadOnlyList<ulong> itemIds)
+    {
+        ArgumentNullException.ThrowIfNull(itemIds);
+        ObjectDisposedException.ThrowIf(disposed, this);
+        if (itemIds.Count == 0)
+        {
+            return [];
+        }
+
+        ulong userId = UserSteamId;
+        bool single = itemIds.Count == 1;
+        List<ItemInfo> results = new(itemIds.Count);
+        int pageSize = (int)Constants.kNumUGCResultsPerPage;
+
+        for (int offset = 0; offset < itemIds.Count; offset += pageSize)
+        {
+            int count = Math.Min(pageSize, itemIds.Count - offset);
+            PublishedFileId_t[] batch = new PublishedFileId_t[count];
+            for (int j = 0; j < count; j++)
+            {
+                batch[j] = new PublishedFileId_t(itemIds[offset + j]);
+            }
+
+            UGCQueryHandle_t query = SteamUGC.CreateQueryUGCDetailsRequest(batch, (uint)count);
+            if (query == UGCQueryHandle_t.Invalid)
+            {
+                throw new WorkshopException("CreateQueryUGCDetailsRequest returned an invalid handle.");
+            }
+
+            try
+            {
+                Require(SteamUGC.SetReturnMetadata(query, true), "SetReturnMetadata");
+                Require(SteamUGC.SetReturnAdditionalPreviews(query, true), "SetReturnAdditionalPreviews");
+                Require(SteamUGC.SetReturnLongDescription(query, true), "SetReturnLongDescription");
+                Require(SteamUGC.SetReturnChildren(query, true), "SetReturnChildren");
+                SteamUGCQueryCompleted_t done = Await<SteamUGCQueryCompleted_t>(
+                    SteamUGC.SendQueryUGCRequest(query),
+                    timeout,
+                    "SendQueryUGCRequest",
+                    null);
+                if (done.m_eResult != EResult.k_EResultOK || (single && done.m_unNumResultsReturned < 1))
+                {
+                    throw new WorkshopException($"The item query failed: {done.m_eResult}, {done.m_unNumResultsReturned} result(s).");
+                }
+
+                for (uint i = 0; i < done.m_unNumResultsReturned; i++)
+                {
+                    // In multi mode a result that cannot be read or carries no id is skipped: its
+                    // requested id then comes back as "not returned by Steam" (Checker.Run).
+                    bool read = SteamUGC.GetQueryUGCResult(query, i, out SteamUGCDetails_t details);
+                    if (single)
+                    {
+                        Require(read, "GetQueryUGCResult");
+                    }
+
+                    ulong id = details.m_nPublishedFileId.m_PublishedFileId;
+                    if (id == 0 && single)
+                    {
+                        id = itemIds[0];
+                    }
+
+                    if (!read || id == 0)
+                    {
+                        continue;
+                    }
+
+                    if (details.m_eResult != EResult.k_EResultOK)
+                    {
+                        if (single)
+                        {
+                            throw new WorkshopException($"Item {id}: {details.m_eResult}.", details.m_eResult.ToString());
+                        }
+
+                        results.Add(ItemInfo.ErrorItem(id, details.m_eResult.ToString()));
+                        continue;
+                    }
+
+                    if (!SteamUGC.GetQueryUGCMetadata(query, i, out string metadata, 5000))
+                    {
+                        metadata = "";
+                    }
+
+                    ulong[] children = [];
+                    if (details.m_unNumChildren > 0)
+                    {
+                        PublishedFileId_t[] rawChildren = new PublishedFileId_t[details.m_unNumChildren];
+                        Require(SteamUGC.GetQueryUGCChildren(query, i, rawChildren, details.m_unNumChildren), "GetQueryUGCChildren");
+                        children = [.. rawChildren.Select(c => c.m_PublishedFileId)];
+                    }
+
+                    results.Add(new ItemInfo
+                    {
+                        Id = id,
+                        Title = details.m_rgchTitle ?? "",
+                        Tags = (details.m_rgchTags ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                        Visibility = VisibilityName(details.m_eVisibility),
+                        TimeUpdated = DateTimeOffset.FromUnixTimeSeconds(details.m_rtimeUpdated),
+                        AdditionalPreviews = SteamUGC.GetQueryUGCNumAdditionalPreviews(query, i),
+                        Metadata = metadata,
+                        OwnedByUser = details.m_ulSteamIDOwner == userId,
+                        Description = details.m_rgchDescription ?? "",
+                        Children = children,
+                        IsCollection = details.m_eFileType == EWorkshopFileType.k_EWorkshopFileTypeCollection,
+                    });
+                }
+            }
+            finally
+            {
+                SteamUGC.ReleaseQueryUGCRequest(query);
+            }
+        }
+
+        return results;
+    }
+
+    /// <summary>Adds a child item to a collection or dependency via SteamUGC.AddDependency.</summary>
+    public void AddDependency(ulong parentId, ulong childId)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        UGCQueryHandle_t query = SteamUGC.CreateQueryUGCDetailsRequest([new PublishedFileId_t(itemId)], 1);
-        if (query == UGCQueryHandle_t.Invalid)
+        AddUGCDependencyResult_t done = Await<AddUGCDependencyResult_t>(
+            SteamUGC.AddDependency(new PublishedFileId_t(parentId), new PublishedFileId_t(childId)),
+            timeout,
+            "AddDependency",
+            null);
+        if (done.m_eResult != EResult.k_EResultOK)
         {
-            throw new WorkshopException("CreateQueryUGCDetailsRequest returned an invalid handle.");
-        }
-
-        try
-        {
-            Require(SteamUGC.SetReturnMetadata(query, true), "SetReturnMetadata");
-            Require(SteamUGC.SetReturnAdditionalPreviews(query, true), "SetReturnAdditionalPreviews");
-            SteamUGCQueryCompleted_t done = Await<SteamUGCQueryCompleted_t>(SteamUGC.SendQueryUGCRequest(query), timeout, "SendQueryUGCRequest", null);
-            if (done.m_eResult != EResult.k_EResultOK || done.m_unNumResultsReturned < 1)
-            {
-                throw new WorkshopException($"The item query failed: {done.m_eResult}, {done.m_unNumResultsReturned} result(s).");
-            }
-
-            Require(SteamUGC.GetQueryUGCResult(query, 0, out SteamUGCDetails_t details), "GetQueryUGCResult");
-            if (details.m_eResult != EResult.k_EResultOK)
-            {
-                throw new WorkshopException($"Item {itemId}: {details.m_eResult}.", details.m_eResult.ToString());
-            }
-
-            if (!SteamUGC.GetQueryUGCMetadata(query, 0, out string metadata, 5000))
-            {
-                metadata = "";
-            }
-
-            return new ItemInfo
-            {
-                Id = itemId,
-                Title = details.m_rgchTitle,
-                Tags = details.m_rgchTags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-                Visibility = VisibilityName(details.m_eVisibility),
-                TimeUpdated = DateTimeOffset.FromUnixTimeSeconds(details.m_rtimeUpdated),
-                AdditionalPreviews = SteamUGC.GetQueryUGCNumAdditionalPreviews(query, 0),
-                Metadata = metadata,
-                OwnedByUser = details.m_ulSteamIDOwner == UserSteamId,
-            };
-        }
-        finally
-        {
-            SteamUGC.ReleaseQueryUGCRequest(query);
+            throw new WorkshopException($"AddDependency({parentId}, {childId}) failed: {done.m_eResult}.", done.m_eResult.ToString());
         }
     }
 
@@ -219,7 +308,7 @@ internal sealed class SteamUpdate(UGCUpdateHandle_t handle, TimeSpan timeout) : 
         => SteamWorkshop.Require(SteamUGC.AddItemPreviewFile(handle, file, EItemPreviewType.k_EItemPreviewType_Image), "AddItemPreviewFile");
 
     /// <summary>SubmitItemUpdate and wait for it, printing progress to stderr about once a second.</summary>
-    public SubmitOutcome Submit(string changeNote)
+    public SubmitOutcome Submit(string? changeNote)
     {
         SubmitItemUpdateResult_t submitted = SteamWorkshop.Await<SubmitItemUpdateResult_t>(SteamUGC.SubmitItemUpdate(handle, changeNote), timeout, "SubmitItemUpdate", () =>
         {

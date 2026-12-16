@@ -2,14 +2,23 @@ using System.Text;
 
 namespace BaroWorkshopUpload.Core;
 
-/// <summary>The Steam side of a publish: create an item and start an update. The exe implements it with Steamworks.NET.</summary>
+/// <summary>The Steam side of Workshop operations. The exe implements it with Steamworks.NET.</summary>
 public interface IWorkshopClient : IDisposable
 {
+    /// <summary>The logged-in user's 64-bit Steam id.</summary>
+    ulong UserSteamId { get; }
+
+    /// <summary>Reads one or more Workshop items. Read-only.</summary>
+    IReadOnlyList<ItemInfo> QueryItems(IReadOnlyList<ulong> itemIds);
+
     /// <summary>Creates a new Community item for Barotrauma; throws <see cref="WorkshopException"/> on failure.</summary>
     (ulong Id, bool NeedsLegalAgreement) CreateItem();
 
     /// <summary>Starts an update of an item; throws <see cref="WorkshopException"/> on failure.</summary>
     IWorkshopUpdate StartUpdate(ulong itemId);
+
+    /// <summary>Adds a child item to a collection or dependency; throws <see cref="WorkshopException"/> on failure.</summary>
+    void AddDependency(ulong parentId, ulong childId);
 }
 
 /// <summary>One item update. Every setter throws <see cref="WorkshopException"/> when Steam refuses it.</summary>
@@ -33,7 +42,7 @@ public interface IWorkshopUpdate
 
     void AddGalleryImage(string file);
 
-    SubmitOutcome Submit(string changeNote);
+    SubmitOutcome Submit(string? changeNote);
 }
 
 /// <summary>What SubmitItemUpdate returned.</summary>

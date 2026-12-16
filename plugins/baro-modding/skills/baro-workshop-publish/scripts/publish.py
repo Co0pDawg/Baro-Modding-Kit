@@ -16,6 +16,9 @@ used are in ../SKILL.md. A mod with any problem is skipped; the others go ahead.
 After an upload: the LocalMods filelist.xml gets modversion, steamworkshopid and gameversion
 and drops expectedhash and installtime (as the game does), the used description and change note
 move into done/, and uploaded gallery images are recorded in the screenshot folder's .published.json.
+With collectionId configured, a new public item is then added to that Workshop collection; a
+failure there prints a FAILED line with the collection.py command to finish it and leaves the
+exit code unchanged.
 
 Usage: python -I publish.py SEL [SEL ...] [--yes | --only-check-steam] [options]
 Exit codes: 0 every mod ready (or published), 1 a mod stopped or failed, 2 usage or config error.
@@ -70,6 +73,11 @@ UPLOADER = (
     / "net8.0"
     / "BaroWorkshopUpload.exe"
 )
+UPLOADER_SLN = Path(_SCRIPTS).parent / "uploader" / "BaroWorkshopUpload.sln"
+STALE_UPLOADER = (
+    "the uploader build is older than the scripts: "
+    f"rebuild it with dotnet build -c Release {UPLOADER_SLN}"
+)
 ITEM_URL = "https://steamcommunity.com/sharedfiles/filedetails/?id={}"
 
 
@@ -105,6 +113,10 @@ class Plan:
     gallery: list[Path] = field(default_factory=list)
     visibility: str | None = None
     game_version: str = ""
+    collection_id: str | None = None
+    collection_title: str | None = None
+    collection_problem: str | None = None
+    collection_unchecked: str | None = None
     pending: bool = False
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -230,7 +242,11 @@ def plan_mod(
 ) -> Plan:
     """Resolve one selector into a Plan, collecting every problem rather than stopping at the first."""
     ov = overrides or Overrides()
-    plan = Plan(selector=selector, game_version=game_version)
+    plan = Plan(
+        selector=selector,
+        game_version=game_version,
+        collection_id=config["collectionId"],
+    )
     if game_is_running:
         plan.problems.append("Barotrauma is running: close the game before publishing")
     try:
@@ -525,6 +541,27 @@ def format_plan(plan: Plan) -> list[str]:
         )
         lines.append(f"  gallery:      {gallery} (from {plan.gallery_dir})")
         lines.append(f"  visibility:   {plan.visibility or 'unchanged'}")
+        if plan.new or plan.pending:
+            if not plan.collection_id:
+                collection = "not configured"
+            elif plan.collection_problem is not None:
+                collection = (
+                    f"will NOT add to {plan.collection_id}: {plan.collection_problem}"
+                )
+            elif plan.visibility not in (None, "public"):
+                collection = (
+                    f"will NOT add to {plan.collection_id}: the item is {plan.visibility}; "
+                    "collection.py sync adds it once it is public"
+                )
+            else:
+                collection = f"will add to {plan.collection_id}"
+                if plan.collection_title is not None:
+                    collection += f" '{plan.collection_title}'"
+                if plan.pending and plan.visibility is None:
+                    collection += " if the item is public"
+                if plan.collection_unchecked is not None:
+                    collection += f"; could not check the collection ({plan.collection_unchecked})"
+            lines.append(f"  collection:   {collection}")
     lines += [f"  warning: {w}" for w in plan.warnings]
     lines += [f"  STOP: {p}" for p in plan.problems]
     return lines
@@ -810,6 +847,113 @@ def _after_failed_create(plan: Plan, workshop_id: str, now: datetime) -> None:
             )
 
 
+def check_collection(
+    exe: Path, collection_id: str, timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES
+) -> tuple[str | None, str | None, str | None]:
+    """Read the collection (read-only) and return (title, problem, unchecked).
+
+    problem is set only for a config problem that must stop the add (not a collection, not
+    owned, Steam reports an error for that item). unchecked is set when the read itself failed
+    or the uploader is too old to tell; the add then still runs and the uploader decides.
+    """
+    try:
+        result = run_uploader(
+            exe,
+            [
+                "check",
+                "--item",
+                collection_id,
+                "--timeout-minutes",
+                f"{timeout_minutes:g}",
+            ],
+        )
+    except OSError as err:
+        return None, None, str(err)
+    error = str(result.get("error") or "")
+    if not result.get("ok"):
+        if error.startswith(f"Item {collection_id}:"):
+            return None, f"Steam reports an error for it ({error})", None
+        return None, None, error or str(result)
+    if "items" not in result:
+        return None, None, STALE_UPLOADER
+    item = result.get("item")
+    if not isinstance(item, dict):
+        return None, None, "Steam returned no item"
+    title = str(item.get("title") or "")
+    if item.get("error"):
+        return title, f"Steam reports an error for it ({item['error']})", None
+    if "isCollection" not in item:
+        # A build with "items" but no "isCollection" also lacks the uploader's own
+        # collection guard, so block the add rather than risk adding to a mod.
+        return title, STALE_UPLOADER, None
+    if item.get("isCollection") is not True:
+        return (
+            title,
+            f"'{title}' is not a Workshop collection; check collectionId",
+            None,
+        )
+    if item.get("ownedByUser") is not True:
+        return (
+            title,
+            f"'{title}' does not belong to the logged-in Steam account",
+            None,
+        )
+    return title, None, None
+
+
+def add_to_collection(
+    plan: Plan, exe: Path, workshop_id: str, visibility: str | None, timeout_arg: str
+) -> None:
+    """Add a newly published public item to the configured collection; report, never raise."""
+    retry = "run collection.py sync --yes to add it"
+    if visibility != "public":
+        print(
+            f"  collection: not added to {plan.collection_id}: the item is "
+            f"{visibility or 'of unknown visibility'}; collection.py sync adds it once it is public"
+        )
+        return
+    if plan.collection_problem is not None:
+        fix = (
+            "rebuild"
+            if plan.collection_problem == STALE_UPLOADER
+            else "fix collectionId"
+        )
+        print(f"  collection: FAILED ({plan.collection_problem}); {fix}, then {retry}")
+        return
+    unchecked = (
+        f"could not check the collection ({plan.collection_unchecked}); "
+        if plan.collection_unchecked is not None
+        else ""
+    )
+    try:
+        col = run_uploader(
+            exe,
+            [
+                "collection",
+                "--id",
+                str(plan.collection_id),
+                "--add",
+                workshop_id,
+                "--timeout-minutes",
+                timeout_arg,
+            ],
+        )
+    except OSError as err:
+        print(f"  collection: FAILED ({unchecked}{err}); {retry}")
+        return
+    if not col.get("ok"):
+        print(f"  collection: FAILED ({unchecked}{col.get('error') or col}); {retry}")
+    elif workshop_id in (col.get("added") or []):
+        print(f"  collection: added to {plan.collection_id}")
+    elif workshop_id in (col.get("alreadyIn") or []):
+        print(f"  collection: already in {plan.collection_id}")
+    else:
+        print(
+            f"  collection: FAILED (the uploader did not report {workshop_id} as added: "
+            f"{col}); {retry}"
+        )
+
+
 def publish_one(
     plan: Plan,
     exe: Path,
@@ -821,6 +965,7 @@ def publish_one(
         raise ValueError("plan is not ready")
     timeout_arg = f"{timeout_minutes:g}"
     live_title: str | None = None
+    live_visibility: str | None = None
     if not plan.new:
         check = run_uploader(
             exe,
@@ -841,6 +986,7 @@ def publish_one(
                 )
                 return False
             live_title = item.get("title")
+            live_visibility = item.get("visibility")
             current = published_version(check)
             if current == plan.version:
                 print(f"  warning: the Workshop item already says modversion {current}")
@@ -914,6 +1060,10 @@ def publish_one(
             "\n".join(f"  {line}" for line in move_to_done(used, text_folder))
         ),
     )
+    if (plan.new or plan.pending) and plan.collection_id and workshop_id:
+        add_to_collection(
+            plan, exe, workshop_id, plan.visibility or live_visibility, timeout_arg
+        )
     print(f"  published: {ITEM_URL.format(workshop_id)}")
     if live_title is not None and live_title != plan.title:
         print(
@@ -1084,6 +1234,16 @@ def main(argv: list[str] | None = None) -> int:
         for sel in args.selectors
     ]
     stop_repeats(plans)
+    collection_id = config["collectionId"]
+    joining = [p for p in plans if p.ok and (p.new or p.pending)]
+    if collection_id and joining and not running:
+        title, problem, unchecked = check_collection(
+            args.uploader, collection_id, args.timeout_minutes
+        )
+        for plan in joining:
+            plan.collection_title = title
+            plan.collection_problem = problem
+            plan.collection_unchecked = unchecked
     for plan in plans:
         print("\n".join(format_plan(plan)))
     if args.only_check_steam:
