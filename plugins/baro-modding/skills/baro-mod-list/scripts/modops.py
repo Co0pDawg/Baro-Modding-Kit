@@ -1365,6 +1365,12 @@ class CleanPlan:
         return not self.problems
 
 
+UNREADABLE_LIST_BLOCKS_CLEAN = (
+    "config_player.xml holds a mod list entry this tool cannot read, so it cannot tell "
+    "which LocalMods folders are enabled; see status"
+)
+
+
 def plan_clean_remove(
     analysis: modfiles.StateAnalysis,
     game_dir: Path,
@@ -1378,6 +1384,10 @@ def plan_clean_remove(
     local_root = game_dir / "LocalMods"
     if not local_root.is_dir():
         plan.problems.append(f"LocalMods folder does not exist at {local_root}")
+        return plan
+    if analysis.config_doc.unknown is not None:
+        # An entry the parser skipped may be an enabled mod, so "not enabled" is unknown.
+        plan.problems.append(UNREADABLE_LIST_BLOCKS_CLEAN)
         return plan
 
     used_profiles = profile_used_local_folders(game_dir, state_dir)

@@ -71,7 +71,7 @@ This is what `enable`, `disable`, `move`, `swap` and `profile apply` do. `restor
 
 **`restore` puts back the whole `config_player.xml`, not only the mod list.** Game settings changed since the backup (volume, graphics, keys) are reverted too; the plan has a note when that applies, so show it to the user. It works even when the current files are damaged or have list problems. It makes a backup of both files first, so `restore` without a timestamp undoes the last write, and running it again redoes it. For an older state, take the timestamp from `backups list`.
 
-`profile save` writes only `<stateDir>/profiles/<NAME>.json` and `clean --remove` only moves folders or links in `LocalMods`. Neither changes the two list files, so neither makes a backup. Both run dry without `--yes` and refuse while Barotrauma is running. `profile save` also refuses a list with problems; `clean --remove` does not.
+`profile save` writes only `<stateDir>/profiles/<NAME>.json` and `clean --remove` only moves folders or links in `LocalMods`. Neither changes the two list files, so neither makes a backup. Both run dry without `--yes` and refuse while Barotrauma is running. `profile save` also refuses a list with problems. `clean` does not, with one exception: when `config_player.xml` holds a mod list entry the tool cannot read, both the listing and `--remove` stop, because that entry may be an enabled mod.
 
 If `Separators.xml` does not exist (Enhanced Mod List is not installed or has never run), commands change only `config_player.xml` and say so.
 

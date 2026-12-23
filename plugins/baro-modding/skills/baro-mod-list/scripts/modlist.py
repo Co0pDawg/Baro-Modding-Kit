@@ -405,6 +405,9 @@ def _run_clean(
     now_fn: Callable[[], datetime],
 ) -> int:
     if not args.remove:
+        if analysis.config_doc.unknown is not None:
+            print(f"  STOP: {modops.UNREADABLE_LIST_BLOCKS_CLEAN}")
+            return 1
         eligible, in_profiles = modops.list_clean_candidates(
             analysis, game_dir, state_dir
         )

@@ -1724,3 +1724,37 @@ def test_config_without_game_dir_names_the_file_to_create(
     err = capsys.readouterr().err
     assert str(tmp_path / "baro-mod-list" / "config.json") in err
     assert "--game-dir" in err
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        b'<package path="LocalMods/UnusedMod/filelist.xml"><extra /></package>',
+        b'<Package path="LocalMods/UnusedMod/filelist.xml" />',
+    ],
+)
+def test_clean_stops_when_a_list_entry_cannot_be_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], entry: bytes
+) -> None:
+    """An entry the parser skips may be an enabled mod, so no folder counts as unused."""
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    config = lab.game / "config_player.xml"
+    raw = config.read_bytes()
+    assert raw.count(b"</regularpackages>") == 1
+    config.write_bytes(
+        raw.replace(b"</regularpackages>", entry + b"</regularpackages>")
+    )
+    before = sorted(p.relative_to(lab.game) for p in lab.game.rglob("*"))
+
+    assert _run(lab, "clean") == 1
+    listing = capsys.readouterr().out
+    assert "cannot tell which LocalMods folders are enabled" in listing
+    assert "UnusedMod" not in listing
+
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    stops = [ln for ln in capsys.readouterr().out.splitlines() if "STOP:" in ln]
+    assert len(stops) == 1
+    assert "cannot tell which LocalMods folders are enabled" in stops[0]
+    assert sorted(p.relative_to(lab.game) for p in lab.game.rglob("*")) == before
+    assert not (lab.state / "removed").exists()
