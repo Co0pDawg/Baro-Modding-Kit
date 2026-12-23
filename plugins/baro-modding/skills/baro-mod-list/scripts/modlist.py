@@ -7,6 +7,7 @@
   modlist.py swap MOD [--to local|workshop] [--yes]
   modlist.py profile save NAME [--yes] | list | show NAME | apply NAME [--yes]
   modlist.py clean [--remove FOLDER [FOLDER ...]] [--even-if-in-profile] [--yes]
+  modlist.py update [MOD ...] [--workshop-dir FOLDER] [--json] [--yes]
   modlist.py backups list
   modlist.py restore [TIMESTAMP] [--yes]
 
@@ -33,6 +34,7 @@ if _SCRIPTS not in sys.path:
 
 import modfiles
 import modops
+import modupdate
 
 
 def game_state() -> bool | None:
@@ -235,6 +237,7 @@ def format_status_text(
             lines.append(f"  - {loc.folder_name}: {label}{extra_str}")
     else:
         lines.append("LocalMods not enabled: none")
+    lines += [f"note: {note}" for note in _unfinished_notes(data_dir)]
     return lines
 
 
@@ -327,6 +330,7 @@ def format_status_json(
             for title, key in analysis.inactive_separator_keys
         ],
         "problems": list(analysis.problems),
+        "notes": _unfinished_notes(data_dir),
         "unusedLocalMods": unused_local,
     }
 
@@ -516,6 +520,253 @@ def _run_clean(
     return 0
 
 
+def _shorten(names: list[str], count: int = 5) -> str:
+    more = f" and {len(names) - count} more" if len(names) > count else ""
+    return ", ".join(names[:count]) + more
+
+
+def _update_plan_lines(plan: modupdate.UpdatePlan) -> list[str]:
+    """Format what `update` found, one block per mod that is not current."""
+    lines: list[str] = []
+    for mod in plan.mods:
+        versions = f"installed {mod.installed_version or '?'}"
+        if mod.state == modupdate.CURRENT:
+            continue
+        if mod.new_version:
+            versions = f"{mod.installed_version} -> {mod.new_version}"
+        stopped = mod.refusal or (mod.named and mod.reason)
+        detail = mod.refusal or mod.reason
+        lines.append(
+            f"  {'STOP: ' if stopped else ''}{mod.label}: {versions}, {mod.state}"
+            + (f" ({detail})" if detail else "")
+        )
+        if mod.installable:
+            if mod.install_time_missing:
+                lines.append("    install time missing, so compared by modversion")
+            for verb, files in (("drops", mod.dropped), ("keeps", mod.kept)):
+                if files:
+                    lines.append(
+                        f"    {verb} {len(files)} file(s) the new version does not have: "
+                        f"{_shorten(files)}"
+                    )
+    lines += [f"  STOP: {message}" for message in plan.unmatched]
+    current = [mod for mod in plan.mods if mod.state == modupdate.CURRENT]
+    lines.append(f"  current: {len(current)}")
+    timeless = [mod.label for mod in current if mod.install_time_missing]
+    if timeless:
+        lines.append(
+            f"  note: install time missing for {len(timeless)} of these, so compared by "
+            f"modversion: {', '.join(timeless)}"
+        )
+    if plan.not_enabled:
+        lines.append(
+            f"  not enabled, so not checked: {plan.not_enabled} (name one to check it)"
+        )
+    return lines
+
+
+def _unfinished_notes(data_dir: Path) -> list[str]:
+    """Say where updates that did not finish left old copies and half-built folders."""
+    old_copies, others = modupdate.unfinished_runs(data_dir)
+    notes: list[str] = []
+    for old in old_copies:
+        place = data_dir / modfiles.WORKSHOP_REL / old.name
+        what = (
+            "a copy is installed; this one may be incomplete, so check the installed one and "
+            "the updates folder of the state folder before you delete it"
+            if place.exists()
+            else f"nothing is installed at {place}, so move it back there before you start "
+            "the game"
+        )
+        notes.append(
+            f"an unfinished update left the old copy of {old.name} at {old}; {what}"
+        )
+    notes += [
+        f"an unfinished update left {run}; it holds no old copy and can be deleted, unless "
+        "an update is running right now"
+        for run in others
+    ]
+    return notes
+
+
+def _update_json(
+    plan: modupdate.UpdatePlan, workshop_dir: Path, **outcome: object
+) -> dict[str, object]:
+    """Build the JSON object for `update --json`."""
+    return {
+        "workshopDir": str(workshop_dir),
+        "mods": [
+            {
+                "workshopId": mod.id,
+                "name": mod.name,
+                "enabled": mod.enabled,
+                "installedVersion": mod.installed_version or None,
+                "newVersion": mod.new_version or None,
+                "state": mod.state,
+                "reason": mod.refusal or mod.reason or None,
+                "refused": bool(mod.refusal),
+                "installTimeMissing": mod.install_time_missing,
+                "dropped": mod.dropped,
+                "kept": mod.kept,
+                "updated": mod.updated,
+                "error": mod.error or None,
+                "oldCopy": str(mod.old_copy) if mod.old_copy else None,
+            }
+            for mod in plan.mods
+        ],
+        "unmatched": plan.unmatched,
+        **outcome,
+    }
+
+
+def _run_update(
+    args: argparse.Namespace,
+    analysis: modfiles.StateAnalysis,
+    steam_items: dict[str, modupdate.SteamItem],
+    *,
+    game_dir: Path,
+    data_dir: Path,
+    state_dir: Path,
+    workshop_dir: Path,
+    check_running: Callable[[], bool],
+    now_fn: Callable[[], datetime],
+    builder: modupdate.Builder | None,
+) -> int:
+    def say(line: str) -> None:
+        if not args.json:
+            print(line)
+
+    plan = modupdate.plan_updates(
+        analysis,
+        steam_items,
+        args.mods,
+        game_dir=game_dir,
+        data_dir=data_dir,
+        workshop_dir=workshop_dir,
+    )
+    ready = plan.ready
+    notes = _unfinished_notes(data_dir)
+    stranded = modupdate.stranded_ids(data_dir)
+    steam_data = datetime.fromtimestamp(
+        modupdate.acf_path(workshop_dir).stat().st_mtime
+    ).astimezone()
+    if analysis.config_doc.unknown is not None and not args.mods:
+        notes.append(
+            "the mod list holds something this tool does not know, so an enabled mod may "
+            "be missing here; see status"
+        )
+    header = (
+        "READY"
+        if ready
+        else "STOPPED"
+        if plan.stopped_by_name or stranded
+        else "NOTHING TO INSTALL"
+    )
+    say(f"== update: {header}")
+    for line in _update_plan_lines(plan):
+        say(line)
+    say(
+        f"  by what Steam knew at {steam_data:%Y-%m-%d %H:%M}; start Steam to look for newer "
+        "versions"
+    )
+    for note in notes:
+        say(f"  note: {note}")
+
+    stop: str | None = None
+    files_unchanged: bool | None = None  # not compared
+
+    def print_json() -> None:
+        if not args.json:
+            return
+        outcome = _update_json(
+            plan,
+            workshop_dir,
+            steamDataFrom=steam_data.isoformat(timespec="seconds"),
+            notes=notes,
+            stopped=stop,
+            dryRun=not args.yes,
+            listFilesUnchanged=files_unchanged,
+        )
+        print(json.dumps(outcome, indent=2))
+
+    if not ready:
+        say(
+            "\nstopped due to problems above; nothing was changed"
+            if plan.stopped_by_name or stranded
+            else "\nno update to install; nothing was changed"
+        )
+    elif not args.yes:
+        say("\ndry run: nothing was changed (add --yes to apply)")
+    elif check_running():
+        stop = (
+            "Barotrauma is running (or process check failed): "
+            "close the game before updating mods"
+        )
+    elif (build := builder or modupdate.pwsh_builder()) is None:
+        stop = (
+            "PowerShell 7 (pwsh) was not found, and installing needs it; "
+            "get it from https://aka.ms/powershell"
+        )
+    else:
+        list_files = (
+            game_dir / "config_player.xml",
+            modfiles.separators_path(data_dir),
+        )
+        before = [modops._read_optional(path) for path in list_files]
+
+        def report(mod: modupdate.ModUpdate) -> None:
+            if mod.updated:
+                say(
+                    f"installed: {mod.label} {mod.installed_version} -> {mod.new_version}"
+                )
+                say(f"  old copy: {mod.old_copy or 'NOT MOVED, see the message'}")
+            if mod.error:
+                print(f"FAILED: {mod.label}: {mod.error}", file=sys.stderr)
+
+        say("")
+        try:
+            modupdate.apply_updates(
+                ready,
+                build,
+                data_dir=data_dir,
+                state_dir=state_dir,
+                workshop_dir=workshop_dir,
+                now=now_fn(),
+                check_running=check_running,
+                report=report,
+            )
+            files_unchanged = before == [
+                modops._read_optional(path) for path in list_files
+            ]
+        except (modfiles.ModListError, OSError) as err:
+            stop = str(err)
+        except BaseException:
+            stop = "interrupted"
+            notes = _unfinished_notes(data_dir)
+            print_json()  # what was installed before it
+            raise
+        finally:
+            notes = _unfinished_notes(data_dir)
+            for note in notes:
+                say(f"note: {note}")
+        if files_unchanged is not None:
+            say(
+                "config_player.xml and Separators.xml: unchanged"
+                if files_unchanged
+                else "PROBLEM: config_player.xml or Separators.xml changed meanwhile, and not "
+                "by this command; run 'status'"
+            )
+    if stop is not None:
+        say(f"STOP: {stop}")
+    print_json()
+    failed = (
+        any(mod.error for mod in plan.mods)
+        or files_unchanged is False
+        or bool(modupdate.stranded_ids(data_dir))
+    )
+    return 1 if failed or stop is not None or plan.stopped_by_name else 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -540,7 +791,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--state-dir",
         type=Path,
         default=argparse.SUPPRESS,
-        help=f"state folder for profiles, backups and removed mods (default: {modfiles.default_state_dir()})",
+        help=f"state folder for profiles, backups, removed mods and old copies of updated mods (default: {modfiles.default_state_dir()})",
     )
 
     parser = argparse.ArgumentParser(
@@ -686,6 +937,31 @@ def _build_parser() -> argparse.ArgumentParser:
         "--yes", action="store_true", help="perform the removal (default is dry run)"
     )
 
+    p_update = sub.add_parser(
+        "update",
+        parents=[common],
+        help="list Workshop mods that are behind Steam's download, and install the downloads",
+    )
+    p_update.add_argument(
+        "mods",
+        nargs="*",
+        metavar="MOD",
+        help="installed Workshop mod (default: every enabled Workshop mod)",
+    )
+    p_update.add_argument(
+        "--workshop-dir",
+        type=Path,
+        default=None,
+        help="Steam's workshop folder (default: workshopDir in the config file, "
+        "else <game-dir>/../../workshop)",
+    )
+    p_update.add_argument(
+        "--json", action="store_true", help="output the result as one JSON object"
+    )
+    p_update.add_argument(
+        "--yes", action="store_true", help="install the updates (default is dry run)"
+    )
+
     p_backups = sub.add_parser(
         "backups", parents=[common], help="list timestamped backups"
     )
@@ -717,6 +993,7 @@ def main(
     is_game_running: Callable[[], bool] | None = None,
     now_fn: Callable[[], datetime] | None = None,
     writer: Callable[[Path, bytes], None] | None = None,
+    builder: modupdate.Builder | None = None,
 ) -> int:
     """Run the baro-mod-list command line."""
     modfiles.use_utf8_output()
@@ -731,6 +1008,7 @@ def main(
             game_dir=args.game_dir,
             data_dir=args.data_dir,
             state_dir=args.state_dir,
+            workshop_dir=args.workshop_dir if args.command == "update" else None,
         )
     except modfiles.ModListError as err:
         print(f"error: {err}", file=sys.stderr)
@@ -984,6 +1262,32 @@ def main(
             now_fn=clock,
             writer=writer,
         )
+
+    if args.command == "update":
+        workshop_dir = Path(cfg["workshopDir"])
+        try:
+            steam_items = modupdate.load_steam_items(workshop_dir)
+        except modfiles.ModListError as err:
+            print(f"error: {err}", file=sys.stderr)
+            for note in _unfinished_notes(data_dir):
+                print(f"note: {note}", file=sys.stderr)
+            return 2
+        try:
+            return _run_update(
+                args,
+                analysis,
+                steam_items,
+                game_dir=game_dir,
+                data_dir=data_dir,
+                state_dir=state_dir,
+                workshop_dir=workshop_dir,
+                check_running=check_running,
+                now_fn=clock,
+                builder=builder,
+            )
+        except (modfiles.ModListError, OSError) as err:
+            print(f"FAILED: {err}", file=sys.stderr)
+            return 1
 
     if args.command == "clean":
         try:

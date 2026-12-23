@@ -100,9 +100,9 @@ You don't need the agent for small changes:
 - **Rename:** double-click it.
 - **Delete:** right-click it.
 
-A newly enabled mod joins whichever section you drop it in.
+A newly enabled mod joins whichever section you drop it in. A DLC that you turn off and on in the game's Extra Content tab goes to the bottom of the list, so move it back afterwards.
 
-For later changes (enabling, disabling, moving, swapping LocalMods/Workshop copies, profiles, and backups), use the [`baro-mod-list`](../plugins/baro-modding/skills/baro-mod-list/SKILL.md) skill.
+For later changes (enabling, disabling, moving, swapping LocalMods/Workshop copies, updating Workshop mods, profiles, and backups), use the [`baro-mod-list`](../plugins/baro-modding/skills/baro-mod-list/SKILL.md) skill.
 
 ## If something goes wrong
 

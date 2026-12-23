@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -84,6 +84,8 @@ class ModLab:
         self.workshop = self.data / "WorkshopMods" / "Installed"
         self.sep_dir = self.data / "ModData" / "Enhanced Mod List"
         self.state = root / "state"
+        self.steam = root / "workshop"
+        self.items: dict[str, dict[str, str]] = {}
         for folder in (self.local, self.dlc, self.workshop, self.sep_dir, self.state):
             folder.mkdir(parents=True, exist_ok=True)
         self._tick = datetime.fromisoformat("2026-12-22T20:00:00+00:00")
@@ -188,6 +190,84 @@ class ModLab:
                 eol=eol,
                 trailing_newline=trailing_newline,
             )
+        )
+        return path
+
+    def add_mod_copy(
+        self,
+        folder: Path,
+        attributes: Mapping[str, str],
+        files: Mapping[str, bytes] | None = None,
+    ) -> Path:
+        """Write a mod folder with these filelist.xml attributes and files."""
+        attrs = " ".join(f'{key}="{_esc(value)}"' for key, value in attributes.items())
+        for rel, content in {
+            "filelist.xml": f"<contentpackage {attrs} />\n".encode(),
+            **(files or {}),
+        }.items():
+            (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+            (folder / rel).write_bytes(content)
+        return folder
+
+    def add_update(
+        self,
+        workshop_id: str,
+        name: str,
+        *,
+        old: str = "1.0",
+        new: str = "2.0",
+        install_time: str | None = "100",
+        latest_time: str = "200",
+        old_files: Mapping[str, bytes] | None = None,
+        new_files: Mapping[str, bytes] | None = None,
+        game_version: str = "1.15.40.0",
+    ) -> str:
+        """Create an installed Workshop mod with a download beside it; return its package key.
+
+        As given by default, the download is newer than the installed copy.
+        """
+        installed = {"name": name, "steamworkshopid": workshop_id, "modversion": old}
+        if install_time is not None:
+            installed["installtime"] = install_time
+        self.add_mod_copy(self.workshop / workshop_id, installed, old_files)
+        self.add_mod_copy(
+            self.download(workshop_id),
+            {"name": name, "modversion": new, "gameversion": game_version},
+            new_files,
+        )
+        self.items[workshop_id] = {
+            "manifest": "11",
+            "latest_manifest": "11",
+            "latest_timeupdated": latest_time,
+        }
+        self.write_acf()
+        return (
+            f"{self.data.as_posix()}/WorkshopMods/Installed/{workshop_id}/filelist.xml"
+        )
+
+    def download(self, workshop_id: str) -> Path:
+        """Return the folder of a mod in Steam's workshop folder."""
+        return self.steam / "content" / "602960" / workshop_id
+
+    def write_acf(self) -> Path:
+        """Write Steam's metadata for self.items; an item without a value has no such line."""
+
+        def block(keys: tuple[str, ...]) -> str:
+            text = ""
+            for item_id, item in self.items.items():
+                lines = [f'\t\t\t"{k}"\t\t"{item[k]}"\n' for k in keys if k in item]
+                if lines:
+                    text += f'\t\t"{item_id}"\n\t\t{{\n{"".join(lines)}\t\t}}\n'
+            return text
+
+        path = self.steam / "appworkshop_602960.acf"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            '"AppWorkshop"\n{\n\t"appid"\t\t"602960"\n'
+            f'\t"WorkshopItemsInstalled"\n\t{{\n{block(("manifest", "size"))}\t}}\n'
+            '\t"WorkshopItemDetails"\n\t{\n'
+            f"{block(('manifest', 'latest_timeupdated', 'latest_manifest'))}\t}}\n}}\n",
+            encoding="utf-8",
         )
         return path
 

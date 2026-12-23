@@ -76,6 +76,7 @@ class ConfigData(TypedDict):
     gameDir: str
     dataDir: str
     stateDir: str
+    workshopDir: str
 
 
 def default_state_dir() -> Path:
@@ -113,11 +114,13 @@ def resolve_paths(
     game_dir: Path | None = None,
     data_dir: Path | None = None,
     state_dir: Path | None = None,
+    workshop_dir: Path | None = None,
 ) -> ConfigData:
-    """Resolve gameDir, dataDir and stateDir from CLI flags and config.json.
+    """Resolve gameDir, dataDir, stateDir and workshopDir from CLI flags and config.json.
 
     gameDir falls back to the BAROTRAUMA_DIR environment variable. Raises ModListError when
     gameDir cannot be resolved, dataDir does not exist or the config file is invalid.
+    workshopDir may not exist: only `update` needs it.
     """
     cfg_path = config_path or default_config_path()
     raw_cfg: dict[str, object] = {}
@@ -169,10 +172,18 @@ def resolve_paths(
         if state_dir is not None
         else (_opt_str("stateDir") or str(default_state_dir()))
     )
+    # The game is in <library>/steamapps/common/Barotrauma, its downloads in steamapps/workshop.
+    steamapps = Path(os.path.abspath(resolved_game)).parent.parent
+    resolved_workshop = (
+        str(workshop_dir)
+        if workshop_dir is not None
+        else (_opt_str("workshopDir") or str(steamapps / "workshop"))
+    )
     return ConfigData(
         gameDir=resolved_game,
         dataDir=resolved_data,
         stateDir=resolved_state,
+        workshopDir=resolved_workshop,
     )
 
 

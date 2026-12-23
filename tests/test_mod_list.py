@@ -1472,6 +1472,7 @@ def test_no_flag_skips_the_running_check(capsys: pytest.CaptureFixture[str]) -> 
         "move",
         "swap",
         "clean",
+        "update",
         "restore",
         "profile save",
         "profile apply",
@@ -1494,6 +1495,8 @@ def test_no_flag_skips_the_running_check(capsys: pytest.CaptureFixture[str]) -> 
             "--to",
             "--remove",
             "--even-if-in-profile",
+            "--json",
+            "--workshop-dir",
         }
 
 
