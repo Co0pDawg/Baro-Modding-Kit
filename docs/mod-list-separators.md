@@ -102,6 +102,8 @@ You don't need the agent for small changes:
 
 A newly enabled mod joins whichever section you drop it in.
 
+For later changes (enabling, disabling, moving, swapping LocalMods/Workshop copies, profiles, and backups), use the [`baro-mod-list`](../plugins/baro-modding/skills/baro-mod-list/SKILL.md) skill.
+
 ## If something goes wrong
 
 - **Headers bunched at the top or bottom:** the mod paths in `Separators.xml` don't match `config_player.xml`. Don't drag anything yet, since that saves the broken layout. Close the game and ask the agent to compare the two files.

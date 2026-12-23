@@ -40,7 +40,7 @@ Read each line as a lead, not a verdict. An attribute vanilla never uses can sti
 6. **Show the person a list** of what is broken, what is outdated and what you suggest, before changing numbers.
 7. **Rebuild overrides with a script** that starts from the current vanilla item, and add a check that fails on any unplanned difference.
 8. **Keep identifiers the same** so items in existing saves survive.
-9. **Run the audit again, then test in game** from `LocalMods` with the Workshop copy turned off.
+9. **Run the audit again, then test in game** from `LocalMods` with the Workshop copy turned off. The `baro-mod-list` skill's `swap` command switches between the two copies.
 
 ## After each game update
 

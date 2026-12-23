@@ -13,7 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from conftest import SUB_SCRIPTS, UPDATE_SCRIPTS
+from conftest import MODLIST_SCRIPTS, SUB_SCRIPTS, UPDATE_SCRIPTS
 from subfixtures import CLEAN_SUB, PREFABS, edit
 
 NAME = "Ünterwasser 日本 ✓"
@@ -73,6 +73,32 @@ def test_audit_prints_non_ascii(tmp_path: Path) -> None:
     result = _run(UPDATE_SCRIPTS / "audit.py", game, "--mod", mod, cwd=folder)
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
     assert result.stdout.decode("utf-8").replace("\r\n", "\n").startswith(f"# Mod audit report: {NAME}\n")
+
+
+def test_mod_list_prints_non_ascii(tmp_path: Path) -> None:
+    folder = _folder(tmp_path)
+    game, data = folder / "game", folder / "data"
+    mod = game / "LocalMods" / "mod 日本"
+    mod.mkdir(parents=True)
+    data.mkdir()
+    (mod / "filelist.xml").write_text(f'<contentpackage name="{NAME}" />', encoding="utf-8")
+    (game / "config_player.xml").write_text(
+        "<config>\n  <contentpackages>\n    <regularpackages />\n  </contentpackages>\n</config>", encoding="utf-8"
+    )
+    tool = MODLIST_SCRIPTS / "modlist.py"
+    folders = ("--game-dir", game, "--data-dir", data, "--state-dir", folder / "状態")
+
+    result = _run(tool, "enable", NAME, *folders, cwd=folder)
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    assert f"add:       [local] {NAME}" in result.stdout.decode("utf-8")
+
+    result = _run(tool, "restore", *folders, cwd=folder)
+    assert result.returncode == 1
+    assert "状態" in result.stdout.decode("utf-8")
+
+    result = _run(tool, "status", "--game-dir", folder / "なし", "--data-dir", data, cwd=folder)
+    assert result.returncode == 2
+    assert "なし" in result.stderr.decode("utf-8")
 
 
 def test_game_version_prints_non_ascii(tmp_path: Path) -> None:

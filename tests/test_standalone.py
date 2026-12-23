@@ -56,6 +56,42 @@ def test_update_mod_runs_alone(tmp_path: Path) -> None:
         assert result.returncode == 0, result.stderr
 
 
+def test_mod_list_runs_alone(tmp_path: Path) -> None:
+    skill = _copy("baro-mod-list", tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    assert (
+        _run(skill / "scripts" / "modlist.py", "--help", cwd=elsewhere).returncode == 0
+    )
+    game = elsewhere / "game"
+    data = elsewhere / "data"
+    state = elsewhere / "state"
+    (game / "LocalMods" / "Alpha").mkdir(parents=True)
+    data.mkdir()
+    (game / "LocalMods" / "Alpha" / "filelist.xml").write_text(
+        '<contentpackage name="Alpha" modversion="1.0.0" />', encoding="utf-8"
+    )
+    (game / "config_player.xml").write_text(
+        "<config>\n  <contentpackages>\n    <regularpackages>\n"
+        '      <!--Alpha-->\n      <package\n        path="LocalMods/Alpha/filelist.xml" />\n'
+        "    </regularpackages>\n  </contentpackages>\n</config>",
+        encoding="utf-8",
+    )
+    result = _run(
+        skill / "scripts" / "modlist.py",
+        "status",
+        "--game-dir",
+        str(game),
+        "--data-dir",
+        str(data),
+        "--state-dir",
+        str(state),
+        cwd=elsewhere,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Alpha" in result.stdout
+
+
 def test_skill_scripts_import_nothing_from_other_skills() -> None:
     names = {p.stem for p in SKILLS.glob("*/scripts/*.py")}
     for path in SKILLS.glob("*/scripts/*.py"):
