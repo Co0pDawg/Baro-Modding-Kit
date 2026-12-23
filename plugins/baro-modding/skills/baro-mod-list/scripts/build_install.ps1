@@ -94,7 +94,7 @@ function Get-RootAttribute {
         [string]$Default = ''
     )
     foreach ($attribute in $Root.Attributes()) {
-        if ($attribute.Name.LocalName -ieq $Name) { return $attribute.Value }
+        if ($attribute.Name.LocalName -ieq $Name -and $attribute.Value) { return $attribute.Value }
     }
     return $Default
 }

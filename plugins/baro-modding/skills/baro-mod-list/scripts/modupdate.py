@@ -1,13 +1,12 @@
 """Find Workshop mods whose installed copy is behind Steam's download, and install those downloads.
 
-The game does this itself when it starts, or when the player presses its update button. Here the
-folder in WorkshopMods/Installed is replaced in place, so the mod list files never change.
+The game does this when the player presses its update button. Here the folder in
+WorkshopMods/Installed is replaced in place, so the mod list files never change.
 """
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import os
 import re
 import shutil
@@ -130,6 +129,7 @@ class SteamItem:
     manifest: str | None  # of the download on disk
     latest_manifest: str | None
     latest_time: int | None
+    size: int | None = None  # of the download on disk, in bytes
 
 
 def _number(block: KeyValues, name: str) -> str | None:
@@ -146,6 +146,11 @@ def _sub_block(block: KeyValues, name: str) -> KeyValues:
     return value
 
 
+def acf_path(workshop_dir: Path) -> Path:
+    """Return where Steam keeps its metadata about the game's Workshop items."""
+    return workshop_dir / f"appworkshop_{APP_ID}.acf"
+
+
 def load_steam_items(workshop_dir: Path) -> dict[str, SteamItem]:
     """Read appworkshop_602960.acf from Steam's workshop folder, by Workshop id.
 
@@ -156,7 +161,7 @@ def load_steam_items(workshop_dir: Path) -> dict[str, SteamItem]:
             f"no Steam workshop folder at {workshop_dir}: set workshopDir in the config file "
             "or pass --workshop-dir (it is steamapps/workshop of the library Barotrauma is in)"
         )
-    path = workshop_dir / f"appworkshop_{APP_ID}.acf"
+    path = acf_path(workshop_dir)
     try:
         app = _sub_block(
             parse_keyvalues(path.read_text(encoding="utf-8-sig")), "AppWorkshop"
@@ -169,10 +174,12 @@ def load_steam_items(workshop_dir: Path) -> dict[str, SteamItem]:
         for item_id in {*on_disk, *details}:
             detail = _sub_block(details, item_id)
             latest_time = _number(detail, "latest_timeupdated")
+            size = _number(_sub_block(on_disk, item_id), "size")
             items[item_id] = SteamItem(
                 manifest=_number(_sub_block(on_disk, item_id), "manifest"),
                 latest_manifest=_number(detail, "latest_manifest"),
                 latest_time=int(latest_time) if latest_time else None,
+                size=int(size) if size else None,
             )
     except (OSError, ValueError, modfiles.ModListError) as err:
         raise modfiles.ModListError(f"cannot read Steam's {path}: {err}") from err
@@ -206,7 +213,7 @@ class ModUpdate:
     dropped: list[str] = field(default_factory=list)
     kept: list[str] = field(default_factory=list)
     # After the run:
-    installed: bool = False
+    updated: bool = False
     error: str = ""
     old_copy: Path | None = None
 
@@ -238,8 +245,8 @@ def _install_time(text: str) -> int | None:
     if match is None:
         return None
     sign, zone_hours, zone_minutes = match.groups()[6:]
-    zone = timedelta(hours=int(zone_hours or 0), minutes=int(zone_minutes or 0))
     try:
+        zone = timedelta(hours=int(zone_hours or 0), minutes=int(zone_minutes or 0))
         year, month, day, hour, minute, second = map(int, match.groups()[:6])
         local = datetime(year, month, day, hour, minute, second)
         utc = local + zone if sign == "-" else local - zone
@@ -332,6 +339,13 @@ def _plan_ready(mod: ModUpdate, attrs: dict[str, str], own_game_version: str) ->
     if links or more_links:
         mod.refusal = f"there is a link inside: {(links + more_links)[0]}"
         return
+    size = sum(file_size for file_size, _ in mod.download_files.values())
+    if mod.item is not None and mod.item.size not in (None, size):
+        mod.refusal = (
+            f"the download has {size} bytes and Steam says {mod.item.size}, so it is not "
+            "complete; let Steam verify the game's files"
+        )
+        return
     mod.dropped, mod.kept = _split_leftovers(
         mod.installed_files, _shipped(mod.download_files)
     )
@@ -347,11 +361,9 @@ def _examine(mod: ModUpdate, item: SteamItem | None, own_game_version: str) -> N
     except modfiles.ModListError as err:
         mod.reason = f"the installed filelist.xml cannot be read ({err})"
         return
-    mod.installed_version = installed.get("modversion", DEFAULT_MOD_VERSION)
+    mod.installed_version = installed.get("modversion") or DEFAULT_MOD_VERSION
     if (mod.folder / COPY_INDICATOR).exists():
-        mod.reason = (
-            "the game did not finish installing it; start the game to repair it"
-        )
+        mod.reason = "the game did not finish installing it, and deletes this copy when it starts"
         return
     if item is None or item.latest_manifest is None or item.latest_time is None:
         mod.reason = "Steam's metadata does not say what the latest version is"
@@ -374,16 +386,16 @@ def _examine(mod: ModUpdate, item: SteamItem | None, own_game_version: str) -> N
         mod.reason = f"the filelist.xml of the download cannot be read ({err})"
         return
     mod.item = item
-    mod.new_version = new.get("modversion", DEFAULT_MOD_VERSION)
+    mod.new_version = new.get("modversion") or DEFAULT_MOD_VERSION
     install_time = _install_time(installed.get("installtime", ""))
     if install_time is not None:
         behind = item.latest_time > install_time
     else:
-        # The game takes such a copy as up to date. Publishing tools leave them.
+        # The game takes such a copy as up to date. A folder copied in by hand has none.
         mod.install_time_missing = True
         newer = _is_newer(mod.new_version, mod.installed_version)
         if newer is None or _is_newer(mod.installed_version, mod.new_version):
-            # A copy the author just published can be ahead of the download: never go back.
+            # A copy put there by hand can be ahead of the download: never go back.
             mod.reason = (
                 "install time missing, and the installed copy looks newer than the download"
                 if newer is False
@@ -393,7 +405,10 @@ def _examine(mod: ModUpdate, item: SteamItem | None, own_game_version: str) -> N
         behind = newer
     mod.state = READY if behind else CURRENT
     if behind:
-        _plan_ready(mod, new, own_game_version)
+        try:
+            _plan_ready(mod, new, own_game_version)
+        except OSError as err:  # such as a file that vanished while it was read
+            mod.refusal = f"its files cannot be read ({err})"
 
 
 @dataclass
@@ -402,6 +417,7 @@ class UpdatePlan:
 
     mods: list[ModUpdate] = field(default_factory=list)
     unmatched: list[str] = field(default_factory=list)  # messages
+    not_enabled: int = 0  # installed mods left out because no mod was named
 
     @property
     def ready(self) -> list[ModUpdate]:
@@ -417,11 +433,24 @@ class UpdatePlan:
         )
 
 
-def _place(mod: modfiles.EnabledModInfo) -> tuple[str, str]:
-    """Return the folder name under WorkshopMods/Installed and the name of an enabled mod."""
+def _enabled_folders(analysis: modfiles.StateAnalysis) -> dict[str, str]:
+    """Return the names of the enabled Workshop mods by their folder in WorkshopMods/Installed.
+
+    A Workshop mod selected as the game's core package is one of them.
+    """
+    folders = {_folder(m): m.name for m in analysis.enabled if m.kind == "workshop"}
+    core_key = analysis.config_doc.core_key or ""
+    core_id = modfiles.key_workshop_id(core_key)
+    if core_id is not None:
+        core = analysis.catalog.lookup(core_key)
+        folders[core.folder_name if core else core_id] = (core and core.name) or core_id
+    return folders
+
+
+def _folder(mod: modfiles.EnabledModInfo) -> str:
     if mod.installed is not None:
-        return mod.installed.folder_name, mod.name
-    return modfiles.key_workshop_id(mod.entry.key) or "", mod.name
+        return mod.installed.folder_name
+    return modfiles.key_workshop_id(mod.entry.key) or ""
 
 
 def plan_updates(
@@ -435,40 +464,44 @@ def plan_updates(
 ) -> UpdatePlan:
     """Compare the enabled Workshop mods, or the ones named, with Steam's downloads."""
     plan = UpdatePlan()
+    enabled = _enabled_folders(analysis)
+    installed_ids = {mod.folder_name for mod in analysis.catalog.workshop}
+    stranded = stranded_ids(data_dir)
     names: dict[str, str] = {}  # by folder name, which is the Workshop id
     if not selectors:
-        names = dict(_place(m) for m in analysis.enabled if m.kind == "workshop")
+        names = enabled
+        plan.not_enabled = len(installed_ids - enabled.keys())
     for selector in selectors:
         hit, _ = modfiles.resolve_enabled_selector(analysis, selector)
         if hit is not None and hit.kind == "workshop":
-            names.update([_place(hit)])
+            names[_folder(hit)] = hit.name
             continue
         mod, err = modfiles.resolve_installed_selector(
             analysis.catalog, selector, kind_filter="workshop"
         )
         if mod is not None:
             names[mod.folder_name] = mod.name
+        elif selector.strip() in stranded:
+            plan.unmatched.append(f"{selector!r}: {STRANDED}")
         elif selector.strip() in items:
             plan.unmatched.append(f"{selector!r}: {FIRST_INSTALL}")
         else:
             plan.unmatched.append(err or f"{selector!r}: no installed mod matches")
 
     own_game_version = read_game_version(game_dir)
-    enabled_ids = {_place(m)[0] for m in analysis.enabled if m.kind == "workshop"}
-    installed_ids = {mod.folder_name for mod in analysis.catalog.workshop}
     for mod_id, name in names.items():
         update = ModUpdate(
             id=mod_id,
             name=name or mod_id,
             folder=data_dir / modfiles.WORKSHOP_REL / mod_id,
             download=workshop_dir / "content" / APP_ID / mod_id,
-            enabled=mod_id in enabled_ids,
+            enabled=mod_id in enabled,
             named=bool(selectors),
         )
         if mod_id in installed_ids:
             _examine(update, items.get(mod_id), own_game_version)
         else:
-            update.reason = FIRST_INSTALL
+            update.reason = STRANDED if mod_id in stranded else FIRST_INSTALL
         plan.mods.append(update)
     return plan
 
@@ -513,11 +546,6 @@ def pwsh_builder() -> Builder | None:
     return build
 
 
-def file_hash(path: Path) -> str | None:
-    """Return the SHA-256 of a file, or None when it does not exist."""
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
-
-
 def unfinished_runs(data_dir: Path) -> tuple[list[Path], list[Path]]:
     """Return (old copies, other staging folders) that updates which did not finish left."""
     old_copies: list[Path] = []
@@ -530,6 +558,13 @@ def unfinished_runs(data_dir: Path) -> tuple[list[Path], list[Path]]:
         if not copies:
             others.append(run)
     return old_copies, others
+
+
+def stranded_ids(data_dir: Path) -> set[str]:
+    """Return the ids of mods whose only copy is in the staging folder of an update."""
+    old_copies, _ = unfinished_runs(data_dir)
+    installed = data_dir / modfiles.WORKSHOP_REL
+    return {old.name for old in old_copies if not (installed / old.name).exists()}
 
 
 def _stage(
@@ -565,8 +600,6 @@ def _check_installed(mod: ModUpdate, want: dict[str, str]) -> None:
         raise modfiles.ModListError(
             "the installed files differ from the ones that were built"
         )
-    attrs = modfiles.read_filelist_attrs(mod.folder / "filelist.xml")
-    mod.new_version = attrs.get("modversion", "")
 
 
 def _swap_in(mod: ModUpdate, new: Path, old: Path, want: dict[str, str]) -> None:
@@ -580,13 +613,20 @@ def _swap_in(mod: ModUpdate, new: Path, old: Path, want: dict[str, str]) -> None
         os.rename(new, mod.folder)
         _check_installed(mod, want)
     except BaseException as err:  # Ctrl-C between the renames must not lose the mod
-        if not os.path.lexists(old):
-            raise  # the first rename failed, so nothing moved
+        if not os.path.lexists(old):  # the first rename failed, so nothing moved
+            if not isinstance(err, OSError):
+                raise
+            raise modfiles.ModListError(
+                f"the installed folder could not be moved ({err}); nothing was changed. Close "
+                f"any program that uses {mod.folder} and run it again"
+            ) from err
         try:
             if os.path.lexists(mod.folder):
                 os.rename(mod.folder, new)
             os.rename(old, mod.folder)
         except OSError as back_err:
+            if not isinstance(err, Exception):
+                raise err from back_err  # stops the run, which then says where the copy is
             raise modfiles.ModListError(
                 f"the install failed ({err!r}) AND the old copy could not be put back "
                 f"({back_err}); it is at {old}, move it to {mod.folder} by hand"
@@ -596,13 +636,25 @@ def _swap_in(mod: ModUpdate, new: Path, old: Path, want: dict[str, str]) -> None
         raise modfiles.ModListError(f"{err}; the old copy was put back") from err
 
 
+def _archive(old: Path, dest: Path) -> None:
+    """Move an old copy to dest; when that fails, say which of the two is whole."""
+    try:
+        modops._move_folder(old, dest)
+    except (modfiles.ModListError, OSError) as err:
+        if not os.path.lexists(dest):
+            raise
+        raise modfiles.ModListError(
+            f"the old copy could not be moved from {old} to {dest}, and either may be "
+            f"incomplete, so compare them before you delete one ({err})"
+        ) from err
+
+
 def _clear_staging(run: Path) -> None:
     """Delete what was built for a run, and its folders once no old copy is left in them."""
     # What cannot be deleted stays, and unfinished_runs finds it.
     with contextlib.suppress(OSError):
-        for name in modops._scan_no_follow(run / "new")[
-            0
-        ]:  # Windows keeps read-only files
+        built = modops._scan_no_follow(run / "new")[0]
+        for name in built:  # Windows does not delete read-only files
             (run / "new" / name).chmod(stat.S_IWRITE | stat.S_IREAD)
         shutil.rmtree(run / "new")
         for folder in (run / "old", run, run.parent):
@@ -622,7 +674,7 @@ def apply_updates(
 ) -> None:
     """Install the downloads of these mods, keeping each old copy under <state_dir>/updates.
 
-    Everything is built first, then swapped in one mod at a time. Sets `installed`, `error` and
+    Everything is built first, then swapped in one mod at a time. Sets `updated`, `error` and
     `old_copy` on each mod and passes it to report. One mod that fails does not stop the others.
     Raises ModListError or OSError when a folder to work in cannot be made.
     """
@@ -640,9 +692,8 @@ def apply_updates(
                 report(mod)
             else:
                 staged.append((mod, want))
-        if (
-            staged
-        ):  # before the first swap, so a folder that cannot be made changes nothing
+        # Before the first swap, so a folder that cannot be made changes nothing.
+        if staged:
             archive = modops._unique_timestamp_dir(state_dir / "updates", now)
             archive.mkdir(parents=True)
         for mod, want in staged:
@@ -655,8 +706,8 @@ def apply_updates(
                         "nothing was changed"
                     )
                 _swap_in(mod, run / "new" / mod.id, old, want)
-                mod.installed = True
-                modops._move_folder(old, archive / mod.id)
+                mod.updated = True
+                _archive(old, archive / mod.id)
                 mod.old_copy = archive / mod.id
             except (modfiles.ModListError, OSError) as err:
                 mod.error = str(err)

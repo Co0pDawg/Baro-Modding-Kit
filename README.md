@@ -71,7 +71,7 @@ export BAROTRAUMA_DIR="$HOME/.local/share/Steam/steamapps/common/Barotrauma"
 
 - The item, bot AI and Lua rules were checked against the source of Barotrauma **1.15.38.1** in December 2026. Most were only read in the source. Marks show which ones we also met in game, tested outside it, or found in a mod's files. The submarine guide comes mostly from building subs, and only parts of it were checked that way. Updates will make some of them wrong, so the skills tell the agent to look things up again.
 - The tools were run on real mods and submarines, but they can't replace playing. Test in game, and back up your saves and subs first.
-- Of the changes `baro-mod-list` makes, disabling a mod, swapping copies and applying a profile have been checked in the game itself so far. Moving, restoring, cleaning up and updating were checked on copies of real files only.
+- Of the changes `baro-mod-list` makes, disabling a mod, swapping copies and applying a profile have been checked in the game itself so far. Enabling was run on a real install, but the game was not started after it. Moving, restoring, cleaning up and updating were checked on copies of real files only.
 - The audit reports leads, not verdicts.
 
 ## Related

@@ -264,7 +264,7 @@ class ModLab:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             '"AppWorkshop"\n{\n\t"appid"\t\t"602960"\n'
-            f'\t"WorkshopItemsInstalled"\n\t{{\n{block(("manifest",))}\t}}\n'
+            f'\t"WorkshopItemsInstalled"\n\t{{\n{block(("manifest", "size"))}\t}}\n'
             '\t"WorkshopItemDetails"\n\t{\n'
             f"{block(('manifest', 'latest_timeupdated', 'latest_manifest'))}\t}}\n}}\n",
             encoding="utf-8",

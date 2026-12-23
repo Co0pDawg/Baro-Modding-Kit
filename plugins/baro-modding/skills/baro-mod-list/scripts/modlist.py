@@ -237,6 +237,7 @@ def format_status_text(
             lines.append(f"  - {loc.folder_name}: {label}{extra_str}")
     else:
         lines.append("LocalMods not enabled: none")
+    lines += [f"note: {note}" for note in _unfinished_notes(data_dir)]
     return lines
 
 
@@ -329,6 +330,7 @@ def format_status_json(
             for title, key in analysis.inactive_separator_keys
         ],
         "problems": list(analysis.problems),
+        "notes": _unfinished_notes(data_dir),
         "unusedLocalMods": unused_local,
     }
 
@@ -541,16 +543,12 @@ def _update_plan_lines(plan: modupdate.UpdatePlan) -> list[str]:
         if mod.installable:
             if mod.install_time_missing:
                 lines.append("    install time missing, so compared by modversion")
-            if mod.dropped:
-                lines.append(
-                    f"    drops {len(mod.dropped)} file(s) the new version does not have: "
-                    f"{_shorten(mod.dropped)}"
-                )
-            if mod.kept:
-                lines.append(
-                    f"    keeps {len(mod.kept)} file(s) the new version does not have: "
-                    f"{_shorten(mod.kept)}"
-                )
+            for verb, files in (("drops", mod.dropped), ("keeps", mod.kept)):
+                if files:
+                    lines.append(
+                        f"    {verb} {len(files)} file(s) the new version does not have: "
+                        f"{_shorten(files)}"
+                    )
     lines += [f"  STOP: {message}" for message in plan.unmatched]
     current = [mod for mod in plan.mods if mod.state == modupdate.CURRENT]
     lines.append(f"  current: {len(current)}")
@@ -560,14 +558,11 @@ def _update_plan_lines(plan: modupdate.UpdatePlan) -> list[str]:
             f"  note: install time missing for {len(timeless)} of these, so compared by "
             f"modversion: {', '.join(timeless)}"
         )
+    if plan.not_enabled:
+        lines.append(
+            f"  not enabled, so not checked: {plan.not_enabled} (name one to check it)"
+        )
     return lines
-
-
-def _stranded_ids(data_dir: Path) -> set[str]:
-    """Return the ids of mods whose only copy is in the staging folder of an update."""
-    old_copies, _ = modupdate.unfinished_runs(data_dir)
-    installed = data_dir / modfiles.WORKSHOP_REL
-    return {old.name for old in old_copies if not (installed / old.name).exists()}
 
 
 def _unfinished_notes(data_dir: Path) -> list[str]:
@@ -602,7 +597,7 @@ def _update_json(
         "workshopDir": str(workshop_dir),
         "mods": [
             {
-                "id": mod.id,
+                "workshopId": mod.id,
                 "name": mod.name,
                 "enabled": mod.enabled,
                 "installedVersion": mod.installed_version or None,
@@ -613,7 +608,7 @@ def _update_json(
                 "installTimeMissing": mod.install_time_missing,
                 "dropped": mod.dropped,
                 "kept": mod.kept,
-                "installed": mod.installed,
+                "updated": mod.updated,
                 "error": mod.error or None,
                 "oldCopy": str(mod.old_copy) if mod.old_copy else None,
             }
@@ -651,10 +646,10 @@ def _run_update(
     )
     ready = plan.ready
     notes = _unfinished_notes(data_dir)
-    stranded = _stranded_ids(data_dir)
-    for mod in plan.mods:
-        if mod.id in stranded:
-            mod.reason = modupdate.STRANDED
+    stranded = modupdate.stranded_ids(data_dir)
+    steam_data = datetime.fromtimestamp(
+        modupdate.acf_path(workshop_dir).stat().st_mtime
+    ).astimezone()
     if analysis.config_doc.unknown is not None and not args.mods:
         notes.append(
             "the mod list holds something this tool does not know, so an enabled mod may "
@@ -670,11 +665,30 @@ def _run_update(
     say(f"== update: {header}")
     for line in _update_plan_lines(plan):
         say(line)
+    say(
+        f"  by what Steam knew at {steam_data:%Y-%m-%d %H:%M}; start Steam to look for newer "
+        "versions"
+    )
     for note in notes:
         say(f"  note: {note}")
 
     stop: str | None = None
-    files_unchanged = True
+    files_unchanged: bool | None = None  # not compared
+
+    def print_json() -> None:
+        if not args.json:
+            return
+        outcome = _update_json(
+            plan,
+            workshop_dir,
+            steamDataFrom=steam_data.isoformat(timespec="seconds"),
+            notes=notes,
+            stopped=stop,
+            dryRun=not args.yes,
+            listFilesUnchanged=files_unchanged,
+        )
+        print(json.dumps(outcome, indent=2))
+
     if not ready:
         say(
             "\nstopped due to problems above; nothing was changed"
@@ -698,10 +712,10 @@ def _run_update(
             game_dir / "config_player.xml",
             modfiles.separators_path(data_dir),
         )
-        before = [modupdate.file_hash(path) for path in list_files]
+        before = [modops._read_optional(path) for path in list_files]
 
         def report(mod: modupdate.ModUpdate) -> None:
-            if mod.installed:
+            if mod.updated:
                 say(
                     f"installed: {mod.label} {mod.installed_version} -> {mod.new_version}"
                 )
@@ -721,33 +735,34 @@ def _run_update(
                 check_running=check_running,
                 report=report,
             )
+            files_unchanged = before == [
+                modops._read_optional(path) for path in list_files
+            ]
+        except (modfiles.ModListError, OSError) as err:
+            stop = str(err)
+        except BaseException:
+            stop = "interrupted"
+            notes = _unfinished_notes(data_dir)
+            print_json()  # what was installed before it
+            raise
         finally:
             notes = _unfinished_notes(data_dir)
             for note in notes:
                 say(f"note: {note}")
-        files_unchanged = before == [modupdate.file_hash(path) for path in list_files]
-        say(
-            "config_player.xml and Separators.xml: unchanged"
-            if files_unchanged
-            else "PROBLEM: config_player.xml or Separators.xml changed meanwhile, and not by "
-            "this command; run 'status'"
-        )
+        if files_unchanged is not None:
+            say(
+                "config_player.xml and Separators.xml: unchanged"
+                if files_unchanged
+                else "PROBLEM: config_player.xml or Separators.xml changed meanwhile, and not "
+                "by this command; run 'status'"
+            )
     if stop is not None:
         say(f"STOP: {stop}")
-    if args.json:
-        outcome = _update_json(
-            plan,
-            workshop_dir,
-            notes=notes,
-            stopped=stop,
-            dryRun=not args.yes,
-            listFilesUnchanged=files_unchanged,
-        )
-        print(json.dumps(outcome, indent=2))
+    print_json()
     failed = (
         any(mod.error for mod in plan.mods)
-        or not files_unchanged
-        or bool(_stranded_ids(data_dir))
+        or files_unchanged is False
+        or bool(modupdate.stranded_ids(data_dir))
     )
     return 1 if failed or stop is not None or plan.stopped_by_name else 0
 
@@ -776,7 +791,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--state-dir",
         type=Path,
         default=argparse.SUPPRESS,
-        help=f"state folder for profiles, backups and removed mods (default: {modfiles.default_state_dir()})",
+        help=f"state folder for profiles, backups, removed mods and old copies of updated mods (default: {modfiles.default_state_dir()})",
     )
 
     parser = argparse.ArgumentParser(

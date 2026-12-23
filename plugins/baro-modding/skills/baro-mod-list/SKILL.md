@@ -14,7 +14,7 @@ Always run the dry run first and show the plan to the user. Only run `--yes` aft
 1. Copy `config.example.json` to `%APPDATA%\baro-mod-list\config.json` (or `~/.config/baro-mod-list/config.json` on Linux) and set `gameDir`. Leave `dataDir`, `stateDir` and `workshopDir` at `null` for the defaults. Personal paths belong there, never in the repo.
    - `dataDir` defaults to `%LOCALAPPDATA%\Daedalic Entertainment GmbH\Barotrauma` on Windows (or `~/.local/share/Daedalic Entertainment GmbH/Barotrauma` on Linux). The tool stops when the folder does not exist, because it would otherwise miss `Separators.xml`.
    - `stateDir` defaults to `%APPDATA%\baro-mod-list` and holds `profiles/`, `backups/`, `removed/`, and `updates/`.
-   - `workshopDir` is Steam's workshop folder, which only `update` reads. It defaults to `<gameDir>/../../workshop`, the `steamapps/workshop` folder of the library the game is in. `update --workshop-dir` wins over it.
+   - `workshopDir` is Steam's workshop folder, which only `update` uses. It defaults to `<gameDir>/../../workshop`, the `steamapps/workshop` folder of the library the game is in. `update --workshop-dir` wins over it.
 2. Or skip the config file and pass `--game-dir` (plus optional `--data-dir` and `--state-dir`) on any command, or set `BAROTRAUMA_DIR` to the game folder. A flag wins over the config file, and the config file over `BAROTRAUMA_DIR`.
 3. Python 3.10 or later. Standard library only; nothing to install. `update --yes` also needs PowerShell 7 (`pwsh`); every other command, and `update` without `--yes`, works without it.
 
@@ -45,7 +45,7 @@ python -I scripts/modlist.py restore 20261222-201500 --yes
 
 ### Selecting mods
 
-A `MOD` selector can be a filelist `name` (loose match ignoring case and punctuation), a `LocalMods` folder name, a Workshop item id, or the full package key. When nothing matches or several mods match, the command stops and lists the candidates; it never guesses. That includes a Workshop id when both the local and the Workshop copy of the mod are enabled: name one by its full key.
+A `MOD` selector can be a filelist `name` (loose match ignoring case and punctuation), a `LocalMods` folder name, a Workshop item id, or the full package key. When nothing matches or several mods match, the command stops and lists the candidates; it never guesses. (`update` leaves out only that name, installs the others and exits with 1.) That includes a Workshop id when both the local and the Workshop copy of the mod are enabled: name one by its full key.
 
 When both a `LocalMods` copy and a Workshop copy are installed, `enable` stops and lists both unless you pass `--local`, `--workshop` or the full key of one of them. A local and a Workshop copy are paired by the `steamworkshopid` in the local `filelist.xml`, or by name when it has none; the output says when a pair is by name only. Enabling a mod whose twin copy is already enabled stops and tells you to use `swap`. `enable` and `swap` refuse a core package, which is selected in the game's menu.
 
@@ -57,7 +57,7 @@ When both a `LocalMods` copy and a Workshop copy are installed, `enable` stops a
 
 ### Updating Workshop mods
 
-`update` compares the installed copy of each enabled Workshop mod (`WorkshopMods/Installed/<id>`) with the copy Steam has downloaded, and with `--yes` installs the newer ones in place. The mod keeps its key, so the load order and the separators stay as they are. It never contacts Steam. Name mods to update only those; a mod that is installed but not enabled can be named too, and with a local and a Workshop copy it always means the Workshop one.
+`update` compares the installed copy of each enabled Workshop mod (`WorkshopMods/Installed/<id>`; also one selected as the core package) with the copy Steam has downloaded, and with `--yes` installs the newer ones in place. The mod keeps its key, so the load order and the separators stay as they are. It never contacts Steam, so it can only know of versions Steam already knows of: it prints how old that knowledge is, and starting Steam refreshes it. Name mods to update only those; a mod that is installed but not enabled can be named too, and with a local and a Workshop copy it always means the Workshop one.
 
 It prints every mod that is not `current`, with the versions it can tell:
 
@@ -65,15 +65,16 @@ It prints every mod that is not `current`, with the versions it can tell:
 - `waiting for Steam`: Steam knows of a newer version but has not downloaded it. Let Steam finish, then run it again.
 - `unknown`, with the reason: no metadata, no download, no installed copy, a `filelist.xml` that cannot be read, a copy the game did not finish, or no way to tell which copy is newer.
 
-Like the game, it goes by the time: a copy is behind when Steam's update time is later than the `installtime` in its `filelist.xml`, which older game versions wrote as a date in words. The game takes a copy without a usable `installtime` (this kit's publish tool leaves such copies) as up to date. `update` compares `modversion` there, and says so. When the installed copy has the higher version (you published it and Steam has not downloaded it yet) or the two cannot be compared, it is `unknown` and stays as it is.
+Like the game, it goes by the time: a copy is behind when Steam's update time is later than the `installtime` in its `filelist.xml`, which can also be a date in words. The game takes a copy without a usable `installtime` (such as a folder copied in by hand) as up to date. `update` compares `modversion` there, and says so. When the installed copy has the higher version (you put a newer build there by hand) or the two cannot be compared, it is `unknown` and stays as it is.
 
-- **It refuses, and says why:** a mod made for a game version below 0.18.3.0 (it needs the game's old path fixes), a folder that is or holds a link or junction, and a mod with no installed copy yet (the game does first installs). The other mods still go ahead. The exit code is 1 when a mod you named cannot be updated or an install failed.
-- **Files the new version no longer has:** old `.lua`, `.cs`, `.dll` and `.xml` files are dropped, because stale code can still load. All others are kept, since the mod may have written them (settings, logs). The plan lists both groups; `--json` lists every file. A mod that saves its settings as `.xml` in its own folder loses them this way: copy them back from the old copy.
+- **It refuses, and says why:** a mod made for a game version below 0.18.3.0 (it needs the game's old path fixes), a folder that is or holds a link or junction, a download with no name, one that is not the size Steam says it is, and a mod with no installed copy yet (the game does first installs). The other mods still go ahead. The exit code is 1 when a mod you named cannot be updated or an install failed.
+- **Files the new version no longer has:** old `.lua`, `.cs`, `.dll` and `.xml` files are dropped, because stale code can still load. All others are kept, since the mod may have written them (settings, logs), unless the new version has a folder where the file was, or a file where its folder was. The plan lists both groups; `--json` lists every file. A mod that saves its settings as `.xml` in its own folder loses them this way: copy them back from the old copy.
 - **Files the new version does have** replace the installed ones, as in the game, also when the mod had changed them.
 - **Steps of `--yes`:** it builds all new folders in `<dataDir>/WorkshopMods/baro-mod-list-staging/`, the way the game would (`scripts/build_install.ps1`). Then, for each mod, it checks that the game is closed, swaps the folders, and compares every installed file with what was built. If a swap or that check fails, the old copy goes back.
 - **Old copies** move to `<stateDir>/updates/<timestamp>/<id>/` and are never deleted. To undo an update, close the game, move the installed folder away and move the old one back. The game may then install the update again.
 - **After an interrupted run**, the next `update` says where the old copy is. When nothing is installed in its place, it also exits with 1: move the copy back before starting the game.
 - At the end it checks that `config_player.xml` and `Separators.xml` did not change.
+- In `--json`, `updated` says what this run installed; `state` and `installedVersion` are from before it. `listFilesUnchanged` is null when nothing was installed. An unreadable `.acf` gives an error and no JSON.
 
 ## Load-order rules
 

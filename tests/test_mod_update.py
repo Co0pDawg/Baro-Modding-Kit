@@ -172,6 +172,13 @@ def test_the_workshop_folder_comes_from_flag_then_config_then_game_folder(
         ("0", "1.0", "200", "update ready", True),
         ("soon", "2.0", "200", "current", True),
         ("2021Y 13M 20D 21HR 07MIN 29SEC UTC", "2.0", "200", "current", True),
+        (
+            "2021Y 02M 20D 21HR 07MIN 29SEC UTC+99999999999",
+            "2.0",
+            "200",
+            "current",
+            True,
+        ),
         # The game's words for 1613855249 in Unix seconds, then with a time zone.
         ("2021Y 02M 20D 21HR 07MIN 29SEC", "2.0", "1613855250", "update ready", False),
         ("2021Y 02M 20D 21HR 07MIN 29SEC UTC", "1.0", "1613855249", "current", False),
@@ -242,12 +249,20 @@ def test_without_an_install_time_a_copy_never_goes_back(
     assert _version(lab, "1") == (new if state == "update ready" else old)
 
 
-def test_a_missing_modversion_is_the_games_default(lab: ModLab) -> None:
+def test_a_missing_modversion_is_the_games_default(
+    lab: ModLab, capsys: pytest.CaptureFixture[str]
+) -> None:
     key = lab.add_update("1", "Alpha", new="1.0.0", install_time=None)
     lab.add_mod_copy(lab.workshop / "1", {"name": "Alpha"})
     lab.write_config([(key, "Alpha")])
-    assert _update(lab, "--yes") == 0
-    assert not (lab.state / "updates").exists()
+    assert _update(lab, "--json") == 0
+    (mod,) = json.loads(capsys.readouterr().out)["mods"]
+    assert (mod["state"], mod["installedVersion"]) == ("current", "1.0.0")
+    for version in ({}, {"modversion": ""}):
+        lab.add_mod_copy(lab.download("1"), {"name": "Alpha", **version})
+        assert _update(lab, "--json") == 0
+        (mod,) = json.loads(capsys.readouterr().out)["mods"]
+        assert (mod["state"], mod["newVersion"]) == ("current", "1.0.0")
 
 
 def _not_downloaded(lab: ModLab) -> None:
@@ -362,6 +377,114 @@ def test_a_current_mod_asked_for_by_name_is_no_problem(
 
 
 # --- Refusals -----------------------------------------------------------------
+
+
+def test_a_workshop_core_package_is_looked_at_too(
+    lab: ModLab, capsys: pytest.CaptureFixture[str]
+) -> None:
+    core = lab.add_update("7", "Total Conversion")
+    lab.add_update("8", "Not Enabled")
+    config = lab.write_config([])
+    text = config.read_text(encoding="utf-8")
+    assert "Content/ContentPackages/Vanilla.xml" in text
+    config.write_text(
+        text.replace("Content/ContentPackages/Vanilla.xml", core), encoding="utf-8"
+    )
+    assert _update(lab, "--yes") == 0
+    out = capsys.readouterr().out
+    assert "installed: Total Conversion [7] 1.0 -> 2.0" in out
+    assert "not enabled, so not checked: 1 " in out
+    assert (_version(lab, "7"), _version(lab, "8")) == ("2.0", "1.0")
+
+
+def test_unknown_content_in_the_mod_list_is_noted(
+    lab: ModLab, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _two_behind(lab)
+    config = lab.game / "config_player.xml"
+    text = config.read_text(encoding="utf-8")
+    config.write_text(
+        text.replace("</regularpackages>", '<mystery path="x" /></regularpackages>'),
+        encoding="utf-8",
+    )
+    assert _update(lab) == 0
+    assert "an enabled mod may be missing here" in capsys.readouterr().out
+    assert _update(lab, "Alpha") == 0
+    assert "may be missing here" not in capsys.readouterr().out
+
+
+def test_the_listing_works_while_the_game_runs(
+    lab: ModLab, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _two_behind(lab)
+    assert _update(lab, running=lambda: True) == 0
+    out = capsys.readouterr().out
+    assert "Alpha [1]: 1.0 -> 2.0, update ready" in out
+    assert "by what Steam knew at " in out
+
+
+def _nameless(lab: ModLab, monkeypatch: pytest.MonkeyPatch) -> None:
+    lab.add_mod_copy(lab.download("1"), {"modversion": "2.0"})
+
+
+def _wrong_size(lab: ModLab, monkeypatch: pytest.MonkeyPatch) -> None:
+    lab.items["1"]["size"] = "5"
+    lab.write_acf()
+
+
+def _vanishing_file(lab: ModLab, monkeypatch: pytest.MonkeyPatch) -> None:
+    scan = modops._scan_no_follow
+
+    def fail(folder: Path) -> object:
+        if folder == lab.workshop / "1":
+            raise FileNotFoundError("gone")
+        return scan(folder)
+
+    monkeypatch.setattr(modops, "_scan_no_follow", fail)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (_nameless, "the download has no name"),
+        (_wrong_size, "Steam says 5, so it is not complete"),
+        (_vanishing_file, "its files cannot be read (gone)"),
+    ],
+)
+def test_a_refused_mod_does_not_stop_the_others(
+    lab: ModLab,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    change: Callable[[ModLab, pytest.MonkeyPatch], None],
+    reason: str,
+) -> None:
+    _two_behind(lab)
+    change(lab, monkeypatch)
+    assert _update(lab, "--yes") == 0
+    assert reason in capsys.readouterr().out
+    assert (_version(lab, "1"), _version(lab, "2")) == ("1.0", "2.0")
+    assert _update(lab, "1", "--json") == 1
+    (mod,) = json.loads(capsys.readouterr().out)["mods"]
+    assert mod["refused"] is True
+
+
+def test_a_download_of_the_right_size_is_installed(lab: ModLab) -> None:
+    _two_behind(lab)
+    files = _tree(lab.download("1")).values()
+    lab.items["1"]["size"] = str(sum(map(len, files)))
+    lab.write_acf()
+    assert _update(lab, "1", "--yes") == 0
+    assert _version(lab, "1") == "2.0"
+
+
+def test_a_folder_that_is_not_named_after_an_id_is_unknown(
+    lab: ModLab, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab.write_config([])
+    lab.add_mod_copy(lab.workshop / "backup", {"name": "Old One"})
+    lab.write_acf()
+    assert _update(lab, "Old One", "--yes") == 1
+    assert "the name of its folder is not a Workshop id" in capsys.readouterr().out
 
 
 def _link_folder(link: Path, target: Path) -> None:
@@ -578,6 +701,45 @@ def _fail_rename_to(
     monkeypatch.setattr(os, "rename", rename)
 
 
+def test_a_folder_in_use_says_that_nothing_changed(
+    lab: ModLab, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _two_behind(lab)
+    before = _tree(lab.workshop / "1")
+    real_rename = os.rename
+
+    def rename(src: str | Path, dst: str | Path) -> None:
+        if Path(src) == lab.workshop / "1":
+            raise PermissionError("in use")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", rename)
+    assert _update(lab, "--yes", "--json") == 1
+    captured = capsys.readouterr()
+    assert "could not be moved (in use); nothing was changed" in captured.err
+    assert "by hand" not in captured.err
+    alpha, beta = json.loads(captured.out)["mods"]
+    assert (alpha["updated"], beta["updated"]) == (False, True)
+    assert "nothing was changed" in alpha["error"]
+    assert _tree(lab.workshop / "1") == before
+
+
+def test_ctrl_c_stops_the_run_even_when_the_old_copy_cannot_go_back(
+    lab: ModLab, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _two_behind(lab)
+    place = lab.workshop / "2"
+    _fail_rename_to(monkeypatch, (place, KeyboardInterrupt()), (place, OSError("no")))
+    with pytest.raises(KeyboardInterrupt):
+        _update(lab, "--yes", "--json")
+    result = json.loads(capsys.readouterr().out)
+    assert result["stopped"] == "interrupted"
+    assert [mod["updated"] for mod in result["mods"]] == [True, False]
+    (note,) = result["notes"]
+    (old,) = _staging(lab).glob("*/old/2")
+    assert str(old) in note
+
+
 def test_a_failed_second_rename_puts_the_old_copy_back(
     lab: ModLab, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -645,10 +807,19 @@ def test_an_old_copy_that_cannot_go_back_is_kept_and_named(
     assert "can be deleted" not in out
     assert f"Alpha [1]: installed ?, unknown ({modupdate.STRANDED})" in out
 
+    assert modlist.main(["status", *lab.base_args()]) == 1
+    assert f"left the old copy of 1 at {old}" in capsys.readouterr().out
+    lab.write_config([(lab.add_update("2", "Beta"), "Beta")])
+    assert _update(lab, "1") == 1  # not enabled now, and named by its id
+    out = capsys.readouterr().out
+    assert f"STOP: '1': {modupdate.STRANDED}" in out
+    assert "first installs" not in out
+    assert _update(lab) == 1  # also when it is not one of the mods looked at
+
     lab.write_acf().write_text("cut off", encoding="utf-8")
     assert _update(lab) == 2
     assert f"left the old copy of 1 at {old}" in capsys.readouterr().err
-    lab.add_update("1", "Alpha")
+    lab.write_config([(lab.add_update("1", "Alpha"), "Alpha")])
     assert _update(lab, "--yes") == 0
     assert "a copy is installed" in capsys.readouterr().out
     assert _tree(old) == before
@@ -705,6 +876,21 @@ def test_a_download_that_changes_during_the_build_is_not_installed(
 
     assert _update(lab, "--yes", builder=build) == 1
     assert "the download changed while it was read" in capsys.readouterr().err
+    assert (_version(lab, "1"), _version(lab, "2")) == ("1.0", "2.0")
+
+
+def test_a_build_that_takes_too_long_does_not_stop_the_others(
+    lab: ModLab, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _two_behind(lab)
+
+    def build(mod: modupdate.ModUpdate, dest: Path) -> None:
+        if mod.id == "1":
+            raise subprocess.TimeoutExpired("pwsh", 900)
+        _copy_build(mod, dest)
+
+    assert _update(lab, "--yes", builder=build) == 1
+    assert "timed out after 900 seconds; nothing was changed" in capsys.readouterr().err
     assert (_version(lab, "1"), _version(lab, "2")) == ("1.0", "2.0")
 
 
@@ -784,19 +970,25 @@ def test_a_state_folder_that_cannot_be_made_changes_nothing(
     before = _tree(lab.workshop)
     (lab.state / "updates").write_bytes(b"a file")
     assert _update(lab, "--yes") == 1
-    assert "FAILED: " in capsys.readouterr().err
+    assert "STOP: " in capsys.readouterr().out
+    assert _update(lab, "--yes", "--json") == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["stopped"]
+    assert result["listFilesUnchanged"] is None
     assert _tree(lab.workshop) == before
     assert not _staging(lab).exists()
 
 
+@pytest.mark.parametrize("name", ["config_player.xml", "Separators.xml"])
 def test_a_list_file_changed_meanwhile_is_a_problem(
-    lab: ModLab, capsys: pytest.CaptureFixture[str]
+    lab: ModLab, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     _two_behind(lab)
 
     def build(mod: modupdate.ModUpdate, dest: Path) -> None:
         _copy_build(mod, dest)
-        with (lab.game / "config_player.xml").open("ab") as handle:
+        folder = lab.sep_dir if name == "Separators.xml" else lab.game
+        with (folder / name).open("ab") as handle:
             handle.write(b"\n")
 
     assert _update(lab, "--yes", builder=build) == 1
@@ -811,7 +1003,7 @@ def test_json_reports_an_install(
     result = json.loads(capsys.readouterr().out)
     (mod,) = result["mods"]
     (archive,) = (lab.state / "updates").iterdir()
-    assert mod["installed"] is True
+    assert mod["updated"] is True
     assert mod["oldCopy"] == str(archive / "1")
     assert (result["dryRun"], result["listFilesUnchanged"]) == (False, True)
 
@@ -891,8 +1083,19 @@ def test_powershell_builds_what_the_game_would(
 def test_altnames_are_not_added_to_a_copy_without_them(lab: ModLab) -> None:
     lab.write_config([(lab.add_update("1", "Alpha"), "Alpha")])
     assert _update(lab, "--yes", builder=None) == 0
-    attrs = modfiles.read_filelist_attrs(lab.workshop / "1" / "filelist.xml")
-    assert (attrs["installtime"], "altnames" in attrs) == ("200", False)
+    path = lab.workshop / "1" / "filelist.xml"
+    want = {
+        "name": "Alpha",
+        "steamworkshopid": "1",
+        "corepackage": "false",
+        "modversion": "2.0",
+        "gameversion": "1.15.40.0",
+        "installtime": "200",
+    }
+    assert ET.parse(path).getroot().attrib == want
+    lab.add_mod_copy(path.parent, {"name": "Alpha", "altnames": "Title"})
+    assert _update(lab, "--yes", builder=None) == 0
+    assert ET.parse(path).getroot().attrib == {**want, "altnames": "Alpha"}
 
 
 @needs_pwsh
