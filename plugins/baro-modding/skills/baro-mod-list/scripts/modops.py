@@ -1075,15 +1075,13 @@ def create_backup(
 
 
 def _backup_folders(state_dir: Path) -> list[Path]:
-    """Return the backup folders this tool made, newest first."""
+    """Return the backup folders this tool made, in no particular order."""
     root = backups_dir(state_dir)
     if not root.is_dir():
         return []
-    return sorted(
-        (p for p in root.iterdir() if p.is_dir() and _TIMESTAMP_DIR.fullmatch(p.name)),
-        key=lambda p: p.name,
-        reverse=True,
-    )
+    return [
+        p for p in root.iterdir() if p.is_dir() and _TIMESTAMP_DIR.fullmatch(p.name)
+    ]
 
 
 def prune_backups(
@@ -1125,6 +1123,24 @@ class BackupInfo:
         return [name for name, there in held if there]
 
 
+def _age_key(backup: BackupInfo) -> tuple[datetime, str]:
+    """Return a sort key by when the backup was made.
+
+    The folder name alone is no guide: early versions named folders in local time, not UTC.
+    The name breaks a tie, and stands in for a time that is missing or unreadable.
+    """
+    try:
+        made = datetime.fromisoformat(backup.created_at)
+    except ValueError:
+        try:
+            made = datetime.strptime(backup.timestamp[:15], "%Y%m%d-%H%M%S")
+        except ValueError:  # the right shape, but no such date
+            made = datetime.min
+    if made.tzinfo is None:
+        made = made.replace(tzinfo=timezone.utc)  # noqa: UP017 - as above
+    return made, backup.timestamp
+
+
 def _same_place(first: str | Path, second: str | Path) -> bool:
     a, b = (os.path.normcase(os.path.realpath(p)) for p in (first, second))
     return a == b
@@ -1158,7 +1174,7 @@ def list_backups(state_dir: Path) -> list[BackupInfo]:
                 has_separators=(folder / "Separators.xml").is_file(),
             )
         )
-    return items
+    return sorted(items, key=_age_key, reverse=True)
 
 
 def plan_restore(

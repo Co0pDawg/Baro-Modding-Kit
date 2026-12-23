@@ -1327,6 +1327,29 @@ def test_file_changed_since_it_was_read_is_not_overwritten(
     assert _order(lab) == [keys["lua"]]
 
 
+def test_separators_changed_since_they_were_read_are_not_overwritten(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Enhanced Mod List saves its own file when a separator is edited in the game."""
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    config = _files(lab)[0]
+
+    def saves_now() -> bool:
+        lab.write_separators([modfiles.Separator(id="9", title="Made in the game")])
+        return False
+
+    code = modlist.main(
+        ["disable", "Purple Grow Light", "--yes", *lab.base_args()],
+        is_game_running=saves_now,
+        now_fn=lab.next_time,
+    )
+    assert code == 1
+    assert "changed on disk" in capsys.readouterr().err
+    assert [sep.title for sep in _sections(lab)] == ["Made in the game"]
+    assert _files(lab)[0] == config
+
+
 def test_failed_first_write_changes_nothing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -3125,3 +3148,117 @@ def test_a_write_keeps_the_mode_of_the_file(tmp_path: Path) -> None:
         path.chmod(mode)
     assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
     assert [path.stat().st_mode & 0o777 for path in paths] == [0o644, 0o664]
+
+
+def test_backups_sort_by_when_they_were_made_not_by_folder_name(
+    tmp_path: Path,
+) -> None:
+    """Early versions named the folder in local time, which can lie ahead of UTC."""
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    (old,) = modops.list_backups(lab.state)
+    early = old.path.with_name("20990101-000000")
+    old.path.rename(early)
+    before_second = _files(lab)
+    assert _run(lab, "disable", "Sonar Hotkeys", "--yes") == 0
+    _newest, oldest = modops.list_backups(lab.state)
+    assert oldest.path == early
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) == before_second
+
+    config, seps = lab.game / "config_player.xml", lab.sep_dir / "Separators.xml"
+    made = modops.create_backup(
+        lab.state, config, seps, reason="fill", now=lab.next_time(), keep=2
+    )
+    left = [b.path for b in modops.list_backups(lab.state)]
+    assert left[0] == made
+    assert len(left) == 2
+    assert early not in left
+
+
+def test_a_backup_without_a_readable_time_sorts_by_its_name(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    names = [
+        "20260102-000000",
+        "20260101-000000-01",
+        "20260101-000000",
+        "20269999-000000",
+    ]
+    for name in names:
+        folder = lab.state / "backups" / name
+        folder.mkdir(parents=True)
+        (folder / "meta.json").write_text('{"createdAt": "soon"}', encoding="utf-8")
+    assert [b.timestamp for b in modops.list_backups(lab.state)] == names
+
+
+def test_a_backup_knows_its_install_however_the_path_is_spelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    monkeypatch.chdir(lab.game.parent)
+    modops.create_backup(
+        lab.state,
+        Path(lab.game.name) / "config_player.xml",
+        lab.sep_dir / "Separators.xml",
+        reason="relative",
+        now=lab.next_time(),
+    )
+    monkeypatch.chdir(tmp_path.parent)
+    (backup,) = modops.list_backups(lab.state)
+    assert backup.is_of(lab.game / "config_player.xml")
+    alias = tmp_path / "alias"
+    _link_folder(alias, lab.game)
+    assert backup.is_of(alias / "config_player.xml")
+
+
+def test_clean_across_drives_stops_at_a_link_added_during_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    source, outside = lab.local / "UnusedMod", tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    real_digests = modops._digests
+
+    def digests(folder: Path, names: object) -> dict[str, str]:
+        if folder == source:
+            _link_folder(source / "late", outside)
+        return real_digests(folder, names)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(modops, "_digests", digests)
+    _across_drives(monkeypatch, lab)
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    assert "changed while it was copied" in capsys.readouterr().err
+    assert (source / "filelist.xml").is_file()
+    assert (outside / "keep.txt").read_text("utf-8") == "keep"
+
+
+def test_profile_apply_plan_shows_moves_into_and_out_of_no_section(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    a, b, c = _lettered(lab, "ABC")
+    lab.write_separators([modfiles.Separator(id="1", title="S", after=a, mods=[b, c])])
+    assert _run(lab, "profile", "save", "target", "--yes") == 0
+    lab.write_config([(a, "A"), (b, "B")])  # C is off, so it is an added mod
+    lab.write_separators([modfiles.Separator(id="1", title="S", mods=[a, b])])
+    capsys.readouterr()
+
+    def section_lines() -> list[str]:
+        lines = (ln.strip() for ln in capsys.readouterr().out.splitlines())
+        return [ln for ln in lines if re.match(r"[ABC]: section ", ln)]
+
+    assert _run(lab, "profile", "apply", "target") == 0
+    (out_of,) = section_lines()
+    assert out_of.startswith("A: section 'S' -> ")
+
+    assert _run(lab, "profile", "save", "all in S", "--yes") == 0
+    assert _run(lab, "profile", "apply", "target", "--yes") == 0
+    capsys.readouterr()
+    assert _run(lab, "profile", "apply", "all in S") == 0
+    (into,) = section_lines()
+    assert into.startswith("A: section ")
+    assert into.endswith(" -> 'S'")

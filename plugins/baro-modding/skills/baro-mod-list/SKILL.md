@@ -64,7 +64,7 @@ This is what `enable`, `disable`, `move`, `swap` and `profile apply` do. `restor
 1. Prints the full plan. For one mod: what changes, its section, and its neighbours above and below. For `profile apply`: the mods added and removed, whether the order changes, the sections added, removed or renamed, and each mod that changes section. Without `--yes`, stops there.
 2. With `--yes`, checks whether Barotrauma is running (and fails closed if the process check itself fails).
 3. Refuses when `status` already shows a separator or duplicate-key problem, so you repair that first. `profile apply` is exempt because it replaces both lists, but it stops when a mod in the profile has no readable `filelist.xml`. It also refuses a change that would leave such a problem behind, a file that changed on disk after the command read it, and a file that holds something a rewrite would drop (an unknown attribute or element, or a comment that is not a mod's name); `status` names it.
-4. Copies `config_player.xml` and `Separators.xml` (if present) into `<stateDir>/backups/<timestamp>/`, keeping the newest 20 backups of this install. The timestamp is in UTC; `backups list` shows the local time next to it.
+4. Copies `config_player.xml` and `Separators.xml` (if present) into `<stateDir>/backups/<timestamp>/`, keeping the newest 20 backups of this install. The timestamp is in UTC (early versions used local time); `backups list` sorts by the real time and shows the local time next to it.
 5. Rewrites only the `<regularpackages>...</regularpackages>` block of `config_player.xml` as text. Everything outside that block stays byte-identical (encoding, BOM, line endings, attribute layout).
 6. Writes each file through a sibling temporary file and `os.replace`. If a write fails or is stopped with Ctrl-C, both files are put back.
 7. Re-reads the written files from disk and checks that they hold exactly what was written. If the write landed but a later check failed, the message says so and names the backup: run `status` before you try again, since repeating a `swap` would undo it.
@@ -73,7 +73,7 @@ This is what `enable`, `disable`, `move`, `swap` and `profile apply` do. `restor
 
 `profile save` writes only `<stateDir>/profiles/<NAME>.json` and `clean --remove` only moves folders or links in `LocalMods`. Neither changes the two list files, so neither makes a backup. Both run dry without `--yes` and refuse while Barotrauma is running. `profile save` also refuses a list with problems, including an enabled mod whose `filelist.xml` is missing or unreadable. `clean` does not, with one exception: any content the tool does not know in the mod list block of `config_player.xml` (an entry, an attribute, a comment that names no mod) stops both the listing and `--remove`, because it may be an enabled mod.
 
-Saving over an existing profile keeps the replaced one as `<NAME>.previous.json` beside it, one level deep; `profile list` does not show it. To get it back, rename it to `<NAME>.json`.
+Saving over an existing profile keeps the replaced one as `<NAME>.previous.json` beside it, one level deep; `profile list` does not show it. To get it back, rename it to `<NAME>.json`. `clean` does not protect folders that only the replaced profile uses; if one was removed, move it back from `<stateDir>/removed/` before applying that profile.
 
 If `Separators.xml` does not exist (Enhanced Mod List is not installed or has never run), commands change only `config_player.xml` and say so.
 
