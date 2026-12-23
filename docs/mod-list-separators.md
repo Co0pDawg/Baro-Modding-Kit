@@ -102,10 +102,10 @@ You don't need the agent for small changes:
 
 A newly enabled mod joins whichever section you drop it in.
 
+For later changes (enabling, disabling, moving, swapping LocalMods/Workshop copies, profiles, and backups), use the [`baro-mod-list`](../plugins/baro-modding/skills/baro-mod-list/SKILL.md) skill.
+
 ## If something goes wrong
 
 - **Headers bunched at the top or bottom:** the mod paths in `Separators.xml` don't match `config_player.xml`. Don't drag anything yet, since that saves the broken layout. Close the game and ask the agent to compare the two files.
 - **A mod behaves differently:** the override check covers items, not how Lua or C# mods affect each other. Move that mod back to where it was.
 - **Undo everything:** close the game and put both backups back.
-
-For later changes (enabling, disabling, moving, swapping LocalMods/Workshop copies, profiles, and backups), use the [`baro-mod-list`](../plugins/baro-modding/skills/baro-mod-list/SKILL.md) skill.

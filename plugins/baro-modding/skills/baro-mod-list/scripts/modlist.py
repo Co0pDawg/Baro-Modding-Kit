@@ -35,8 +35,8 @@ import modfiles
 import modops
 
 
-def game_running() -> bool:
-    """Return True when Barotrauma is running or the process check fails."""
+def game_state() -> bool | None:
+    """Return whether Barotrauma is running, or None when the process check fails."""
     cmd = (
         ["tasklist", "/FI", "IMAGENAME eq Barotrauma.exe", "/FO", "CSV", "/NH"]
         if os.name == "nt"
@@ -47,6 +47,7 @@ def game_running() -> bool:
             cmd,
             capture_output=True,
             text=True,
+            errors="replace",  # tasklist writes OEM bytes, which may not decode
             timeout=60,
             check=False,
         )
@@ -55,20 +56,26 @@ def game_running() -> bool:
             f"could not check whether Barotrauma is running: {err}",
             file=sys.stderr,
         )
-        return True
+        return None
     if out.returncode != 0:
         detail = (out.stderr or out.stdout).strip() or f"exit {out.returncode}"
         print(
             f"could not check whether Barotrauma is running: {detail}",
             file=sys.stderr,
         )
-        return True
+        return None
     if os.name == "nt":
         return "barotrauma.exe" in out.stdout.lower()
     return any(
-        Path(line.strip()).name.lower() == "barotrauma"
+        # Under Proton and Wine the process keeps its Windows name.
+        Path(line.strip()).name.lower() in ("barotrauma", "barotrauma.exe")
         for line in out.stdout.splitlines()
     )
+
+
+def game_running() -> bool:
+    """Return True when Barotrauma is running or the process check fails."""
+    return game_state() is not False
 
 
 def _format_bytes(size: int) -> str:
@@ -119,9 +126,9 @@ def format_status_text(
     game_dir: Path,
     data_dir: Path,
     *,
-    running: bool,
+    running: bool | None,
 ) -> list[str]:
-    """Format the human-readable `status` output."""
+    """Format the human-readable `status` output; running is None when the check failed."""
     lines: list[str] = []
     sep_doc = analysis.separators_doc
     sep_summary = (
@@ -136,6 +143,11 @@ def format_status_text(
         lines.append(
             "note: Barotrauma is running; config_player.xml may be older than the in-game mod list"
         )
+    elif running is None:
+        lines.append(
+            "note: could not check whether Barotrauma is running; if it is, "
+            "config_player.xml may be older than the in-game mod list"
+        )
     if sep_doc is None:
         lines.append(
             f"note: Separators.xml not found at {modfiles.separators_path(data_dir)}; showing flat load order"
@@ -147,38 +159,29 @@ def format_status_text(
         for mod in analysis.enabled:
             lines.append(_format_enabled_line(mod, enabled_norm_keys))
     else:
-        current_section: str | None = None
+        filled = {mod.section_index for mod in analysis.enabled}
         printed_sections: set[int] = set()
-        sep_by_key: dict[str, int] = {}
-        for idx, sep in enumerate(sep_doc.separators):
-            for k in sep.mods:
-                sep_by_key.setdefault(k, idx)
-
+        previous: modfiles.EnabledModInfo | None = None
         for mod in analysis.enabled:
-            sec_idx = sep_by_key.get(mod.entry.key)
-            sec_title = (
-                sep_doc.separators[sec_idx].title if sec_idx is not None else None
-            )
-            if sec_idx is not None and sec_title != current_section:
+            sec_idx = mod.section_index
+            if previous is not None and sec_idx == previous.section_index:
+                pass  # still under the same header
+            elif sec_idx is None:
+                above = previous is None
+                lines.append(
+                    f"== ({'above first separator' if above else 'no section'})"
+                )
+            else:
                 # Print any empty separators whose position falls just before this section.
                 for empty_idx in range(sec_idx):
-                    if empty_idx not in printed_sections and not any(
-                        modfiles.normalize_key(k) in enabled_norm_keys
-                        for k in sep_doc.separators[empty_idx].mods
-                    ):
+                    if empty_idx not in printed_sections and empty_idx not in filled:
                         lines.append(
                             f"== {sep_doc.separators[empty_idx].title} (empty)"
                         )
                         printed_sections.add(empty_idx)
-                lines.append(f"== {sec_title}")
+                lines.append(f"== {mod.section_title}")
                 printed_sections.add(sec_idx)
-                current_section = sec_title
-            elif sec_idx is None and current_section is None:
-                if mod.index == 0:
-                    lines.append("== (above first separator)")
-            elif sec_idx is None:
-                lines.append("== (no section)")
-                current_section = ""
+            previous = mod
             lines.append(_format_enabled_line(mod, enabled_norm_keys))
 
         for rem_idx, sep in enumerate(sep_doc.separators):
@@ -204,7 +207,12 @@ def format_status_text(
         lines.append("Problems: none")
 
     lines.append("")
-    if analysis.unused_local:
+    if analysis.config_doc.unknown is not None:
+        lines.append(
+            "LocalMods not enabled: unknown, because the mod list holds something this "
+            "tool does not know (see the problem above)"
+        )
+    elif analysis.unused_local:
         lines.append(f"LocalMods not enabled ({len(analysis.unused_local)}):")
         for loc in analysis.unused_local:
             label = loc.name or "(no filelist.xml)"
@@ -235,9 +243,14 @@ def format_status_json(
     game_dir: Path,
     data_dir: Path,
     *,
-    running: bool,
+    running: bool | None,
 ) -> dict[str, object]:
-    """Build the JSON object for `status --json`."""
+    """Build the JSON object for `status --json`.
+
+    When the process check failed (running is None) gameRunning is true, the safe reading,
+    and gameRunningCheckFailed too. unusedLocalMods is null when the mod list holds
+    something unknown, which may be one of those mods.
+    """
     enabled_norm_keys = analysis.enabled_keys
     enabled_list = [
         {
@@ -275,31 +288,37 @@ def format_status_json(
         if analysis.separators_doc is not None
         else None
     )
-    unused_local = [
-        {
-            "folder": loc.folder_name,
-            "name": loc.name,
-            "key": loc.key,
-            "hasFilelist": loc.has_filelist,
-            "isJunction": loc.is_junction_link,
-            "isSymlink": loc.is_link and not loc.is_junction_link,
-            "linkTarget": loc.link_target,
-            "workshopTwins": [
-                {
-                    "workshopId": tm.twin.workshop_id,
-                    "key": tm.twin.key,
-                    "pairedBy": tm.by,
-                    "enabled": modfiles.normalize_key(tm.twin.key) in enabled_norm_keys,
-                }
-                for tm in analysis.catalog.twins.get(loc.key, [])
-            ],
-        }
-        for loc in analysis.unused_local
-    ]
+    unused_local = (
+        None
+        if analysis.config_doc.unknown is not None
+        else [
+            {
+                "folder": loc.folder_name,
+                "name": loc.name,
+                "key": loc.key,
+                "hasFilelist": loc.has_filelist,
+                "isJunction": loc.is_junction_link,
+                "isSymlink": loc.is_link and not loc.is_junction_link,
+                "linkTarget": loc.link_target,
+                "workshopTwins": [
+                    {
+                        "workshopId": tm.twin.workshop_id,
+                        "key": tm.twin.key,
+                        "pairedBy": tm.by,
+                        "enabled": modfiles.normalize_key(tm.twin.key)
+                        in enabled_norm_keys,
+                    }
+                    for tm in analysis.catalog.twins.get(loc.key, [])
+                ],
+            }
+            for loc in analysis.unused_local
+        ]
+    )
     return {
         "gameDir": str(game_dir),
         "dataDir": str(data_dir),
-        "gameRunning": running,
+        "gameRunning": running is not False,
+        "gameRunningCheckFailed": running is None,
         "separatorsPresent": analysis.separators_doc is not None,
         "enabled": enabled_list,
         "sections": sections,
@@ -382,15 +401,18 @@ def _run_change_plan(
         for prob in post_fatal:
             print(f"  note: the restored list has a problem: {prob}")
     elif post_fatal:
-        print("verification FAILED after write:", file=sys.stderr)
+        print(
+            "verification FAILED after write (run 'status' before you try again):",
+            file=sys.stderr,
+        )
         for prob in post_fatal:
             print(f"  PROBLEM: {prob}", file=sys.stderr)
         return 1
-    for prob in result.post_analysis.disk_problems:
-        print(f"  note: {prob}")
+    for note in (*result.notes, *result.post_analysis.disk_problems):
+        print(f"  note: {note}")
     print(
         f"verified: {len(result.post_analysis.enabled)} enabled packages, "
-        "both files read back as written"
+        f"{wrote} read back as written"
     )
     return 0
 
@@ -406,7 +428,7 @@ def _run_clean(
 ) -> int:
     if not args.remove:
         if analysis.config_doc.unknown is not None:
-            print(f"  STOP: {modops.UNREADABLE_LIST_BLOCKS_CLEAN}")
+            print(f"  STOP: {modops.UNKNOWN_LIST_BLOCKS_CLEAN}")
             return 1
         eligible, in_profiles = modops.list_clean_candidates(
             analysis, game_dir, state_dir
@@ -483,7 +505,7 @@ def _run_clean(
         return 1
     try:
         batch_dir, result_lines = modops.apply_clean_remove(
-            clean_plan, state_dir, now=now_fn()
+            clean_plan, analysis, state_dir, now=now_fn()
         )
     except (modfiles.ModListError, OSError) as err:
         print(f"FAILED: {err}", file=sys.stderr)
@@ -506,7 +528,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--game-dir",
         type=Path,
         default=argparse.SUPPRESS,
-        help="Barotrauma install folder (contains config_player.xml and LocalMods/)",
+        help="Barotrauma install folder (default: gameDir in the config file, else BAROTRAUMA_DIR)",
     )
     common.add_argument(
         "--data-dir",
@@ -680,7 +702,7 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default=None,
         metavar="TIMESTAMP",
-        help="backup timestamp to restore (default: newest)",
+        help="backup timestamp to restore (default: the newest that holds a config_player.xml)",
     )
     p_restore.add_argument(
         "--yes", action="store_true", help="apply the restore (default is dry run)"
@@ -720,23 +742,29 @@ def main(
 
     # Commands that do not need config_player.xml:
     if args.command == "backups" and args.backups_cmd == "list":
-        items = modops.list_backups(state_dir)
+        try:
+            items = modops.list_backups(state_dir)
+        except OSError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
         if not items:
             print(f"No backups in {modops.backups_dir(state_dir)}")
             return 0
         print(f"Backups in {modops.backups_dir(state_dir)} ({len(items)}):")
         for item in items:
-            files = "config_player.xml" + (
-                ", Separators.xml" if item.has_separators else ""
-            )
+            files = ", ".join(item.files) or "no list file"
+            made = f"  {item.created_at}" if item.created_at else ""
             reason = f" — {item.reason}" if item.reason else ""
-            print(f"  {item.timestamp}  [{files}]{reason}")
+            origin = ""
+            if not item.is_of(game_dir / "config_player.xml"):
+                origin = f" (other install: {item.config_path or 'not recorded'})"
+            print(f"  {item.timestamp}{made}  [{files}]{reason}{origin}")
         return 0
 
     if args.command == "profile" and args.profile_cmd == "list":
         try:
             profs = modops.list_profiles(state_dir)
-        except modfiles.ModListError as err:
+        except (modfiles.ModListError, OSError) as err:
             print(f"error: {err}", file=sys.stderr)
             return 1
         if not profs:
@@ -786,8 +814,15 @@ def main(
         return 0
 
     if args.command == "restore":
+        try:
+            restore_plan = modops.plan_restore(
+                game_dir, data_dir, state_dir, args.timestamp
+            )
+        except OSError as err:
+            print(f"error: {err}", file=sys.stderr)
+            return 1
         return _run_change_plan(
-            modops.plan_restore(game_dir, data_dir, state_dir, args.timestamp),
+            restore_plan,
             None,
             game_dir,
             data_dir,
@@ -803,14 +838,13 @@ def main(
         cfg_doc = modfiles.load_config_player(game_dir)
         sep_doc = modfiles.load_separators(data_dir)
         catalog = modfiles.build_catalog(game_dir, data_dir)
-    except modfiles.ModListError as err:
+        analysis = modfiles.analyze_state(game_dir, cfg_doc, sep_doc, catalog)
+    except (modfiles.ModListError, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
 
-    analysis = modfiles.analyze_state(game_dir, cfg_doc, sep_doc, catalog)
-
     if args.command == "status":
-        running = check_running()
+        running = is_game_running() if is_game_running is not None else game_state()
         if args.json:
             print(
                 json.dumps(
@@ -907,6 +941,8 @@ def main(
             )
             action_word = "overwrite" if save_plan.overwrites else "create"
             print(f"  file:     {save_plan.target_path} ({action_word})")
+            if save_plan.overwrites:
+                print(f"  replaced: kept as {save_plan.previous_path}")
             print(f"  snapshot: {len(save_plan.packages)} packages, {sep_str}")
         for warn in save_plan.warnings:
             print(f"  note: {warn}")
@@ -926,7 +962,9 @@ def main(
             )
             return 1
         try:
-            saved_path = modops.apply_profile_save(save_plan, clock())
+            saved_path = modops.apply_profile_save(
+                save_plan, analysis, data_dir, clock()
+            )
         except (modfiles.ModListError, OSError) as err:
             print(f"FAILED: {err}", file=sys.stderr)
             return 1

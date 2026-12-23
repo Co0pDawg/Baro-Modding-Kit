@@ -8,13 +8,23 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import modfiles
 import modlist
 import modops
 import pytest
 from modlistfixtures import ModLab, make_config_xml, make_separators_xml
+
+
+@pytest.fixture(autouse=True)
+def _no_game_dir_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's own BAROTRAUMA_DIR out of every test."""
+    monkeypatch.delenv("BAROTRAUMA_DIR", raising=False)
 
 
 def _seed_standard(lab: ModLab) -> dict[str, str]:
@@ -553,7 +563,7 @@ def test_profile_save_list_show_apply_and_missing_filelist_stop(
 # --- Backups, rotation, rollback, game-running -------------------------------
 
 
-def test_backup_rotation_keeps_newest_20_and_restore(
+def test_backup_rotation_keeps_newest_20(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     lab = ModLab(tmp_path)
@@ -658,9 +668,11 @@ def test_clean_list_move_and_refusals(
     # clean list excludes UnusedMod (held by profile) and shows TurretAmmoOrders + NameMatchedLocal.
     assert _run(lab, "clean") == 0
     out = capsys.readouterr().out
-    assert "TurretAmmoOrders" in out
-    assert "Held by saved profiles" in out
-    assert "UnusedMod" in out
+    offered, held = out.split("Held by saved profiles")
+    assert "TurretAmmoOrders" in offered
+    assert "NameMatchedLocal" in offered
+    assert "UnusedMod" not in offered
+    assert "- UnusedMod: used by uses-unused" in held
 
     assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
     assert "used by saved profile(s) uses-unused" in capsys.readouterr().out
@@ -826,7 +838,7 @@ def test_python310_compatibility_no_path_is_junction() -> None:
                 ), f"Path.is_junction() is Python 3.12+ only: {py_file}:{node.lineno}"
 
 
-# --- Byte-level helpers and cases the first pass missed ----------------------
+# --- Byte-level helpers, unknown content, section rules ----------------------
 
 
 def _files(lab: ModLab) -> tuple[bytes, bytes]:
@@ -1297,7 +1309,7 @@ def test_write_that_does_not_land_is_reported(
 def test_file_changed_since_it_was_read_is_not_overwritten(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The game rewrites config_player.xml as it exits, right before our check passes."""
+    """The game can save config_player.xml as it exits, right before our check passes."""
     lab = ModLab(tmp_path)
     keys = _seed_standard(lab)
 
@@ -1431,9 +1443,18 @@ def test_game_running_reads_the_process_list(
 
 
 def test_no_flag_skips_the_running_check(capsys: pytest.CaptureFixture[str]) -> None:
-    for command in ("enable", "disable", "move", "swap", "clean", "restore"):
+    for command in (
+        "enable",
+        "disable",
+        "move",
+        "swap",
+        "clean",
+        "restore",
+        "profile save",
+        "profile apply",
+    ):
         with pytest.raises(SystemExit):
-            modlist.main([command, "--help"])
+            modlist.main([*command.split(), "--help"])
         options = set(re.findall(r"--[a-z-]+", capsys.readouterr().out))
         assert options <= {
             "--help",
@@ -1731,12 +1752,13 @@ def test_config_without_game_dir_names_the_file_to_create(
     [
         b'<package path="LocalMods/UnusedMod/filelist.xml"><extra /></package>',
         b'<Package path="LocalMods/UnusedMod/filelist.xml" />',
+        b"<!--a comment that names no mod-->",
     ],
 )
-def test_clean_stops_when_a_list_entry_cannot_be_read(
+def test_clean_stops_when_the_list_holds_unknown_content(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], entry: bytes
 ) -> None:
-    """An entry the parser skips may be an enabled mod, so no folder counts as unused."""
+    """What the parser skips may be an enabled mod, so no folder counts as unused."""
     lab = ModLab(tmp_path)
     _seed_standard(lab)
     config = lab.game / "config_player.xml"
@@ -1749,6 +1771,7 @@ def test_clean_stops_when_a_list_entry_cannot_be_read(
 
     assert _run(lab, "clean") == 1
     listing = capsys.readouterr().out
+    assert "something this tool does not know" in listing
     assert "cannot tell which LocalMods folders are enabled" in listing
     assert "UnusedMod" not in listing
 
@@ -1758,3 +1781,1347 @@ def test_clean_stops_when_a_list_entry_cannot_be_read(
     assert "cannot tell which LocalMods folders are enabled" in stops[0]
     assert sorted(p.relative_to(lab.game) for p in lab.game.rglob("*")) == before
     assert not (lab.state / "removed").exists()
+
+
+# --- Setup: folders, environment, unreadable files ---------------------------
+
+
+def _use_default_folders(lab: ModLab, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the lab's data and state folders the ones the tool finds by itself."""
+    monkeypatch.setenv("APPDATA", str(lab.root / "roaming"))
+    monkeypatch.setenv("LOCALAPPDATA", str(lab.root / "local"))
+    monkeypatch.setenv("HOME", str(lab.root / "home"))
+    lab.data = modfiles.default_data_dir()
+    lab.workshop = lab.data / "WorkshopMods" / "Installed"
+    lab.sep_dir = lab.data / "ModData" / "Enhanced Mod List"
+    lab.state = modfiles.default_state_dir()
+    for folder in (lab.workshop, lab.sep_dir):
+        folder.mkdir(parents=True)
+
+
+def test_shipped_example_with_only_game_dir_set_edits_both_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lab = ModLab(tmp_path)
+    _use_default_folders(lab, monkeypatch)
+    _seed_standard(lab)
+    example = Path(modlist.__file__).resolve().parent.parent / "config.example.json"
+    settings = json.loads(example.read_text(encoding="utf-8"))
+    settings["gameDir"] = str(lab.game)
+    config = modfiles.default_config_path()
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps(settings), encoding="utf-8")
+
+    code = modlist.main(
+        ["disable", "Purple Grow Light", "--yes"],
+        is_game_running=lambda: False,
+        now_fn=lab.next_time,
+    )
+    assert code == 0
+    assert [b"PurpleGrowLight" in raw for raw in _files(lab)] == [False, False]
+    assert (lab.state / "backups").is_dir()
+
+
+def test_default_data_dir_per_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    tail = Path("Daedalic Entertainment GmbH") / "Barotrauma"
+    if os.name == "nt":
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "elsewhere"))
+        assert modfiles.default_data_dir() == tmp_path / "elsewhere" / tail
+        monkeypatch.delenv("LOCALAPPDATA")
+        assert modfiles.default_data_dir() == tmp_path / "AppData" / "Local" / tail
+    else:
+        assert modfiles.default_data_dir() == tmp_path / ".local" / "share" / tail
+    monkeypatch.delenv("APPDATA", raising=False)
+    assert modfiles.default_state_dir() == tmp_path / ".config" / "baro-mod-list"
+
+
+def test_missing_data_dir_stops_instead_of_skipping_the_separators(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    before = _files(lab)
+    lab_data, lab.data = lab.data, tmp_path / "nowhere"
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 2
+    err = capsys.readouterr().err
+    assert str(tmp_path / "nowhere") in err
+    assert "dataDir" in err
+    lab.data = lab_data
+    assert _files(lab) == before
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("{", "cannot read config"),
+        ("[]", "must hold a JSON object"),
+        ('{"gameDir": ""}', "gameDir must be a non-empty path"),
+        ('{"gameDir": 5}', "gameDir must be a non-empty path"),
+        ('{"gameDir": "x", "dataDir": " "}', "dataDir must be a non-empty path"),
+    ],
+)
+def test_bad_config_file_is_a_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str, shown: str
+) -> None:
+    config = tmp_path / "config.json"
+    config.write_text(text, encoding="utf-8")
+    args = ["status", "--config", str(config)]
+    assert modlist.main(args, is_game_running=lambda: False) == 2
+    err = capsys.readouterr().err
+    assert shown in err
+    assert str(config) in err
+
+
+def test_game_dir_comes_from_flag_then_config_then_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _use_default_folders(lab, monkeypatch)
+    places = [tmp_path / name for name in ("by-variable", "by-config", "by-flag")]
+    for place in places:
+        place.mkdir()
+        shutil.copy(lab.write_config([]), place)
+
+    def used(*args: str) -> str:
+        assert modlist.main(["status", *args], is_game_running=lambda: False) == 0
+        return capsys.readouterr().out
+
+    monkeypatch.setenv("BAROTRAUMA_DIR", str(places[0]))
+    assert f"gameDir: {places[0]}\n" in used()
+    config = modfiles.default_config_path()
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"gameDir": str(places[1])}), encoding="utf-8")
+    assert f"gameDir: {places[1]}\n" in used()
+    assert f"gameDir: {places[2]}\n" in used("--game-dir", str(places[2]))
+
+    config.unlink()
+    monkeypatch.setenv("BAROTRAUMA_DIR", "  ")
+    assert modlist.main(["status"], is_game_running=lambda: False) == 2
+    assert "BAROTRAUMA_DIR" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("encoding", ["gb2312", "no-such-encoding"])
+def test_one_filelist_with_an_unknown_encoding_does_not_stop_the_tool(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], encoding: str
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    (lab.local / "UnusedMod" / "filelist.xml").write_text(
+        f'<?xml version="1.0" encoding="{encoding}"?>\n<contentpackage name="Odd" />',
+        encoding="utf-8",
+    )
+    assert _run(lab, "status") == 0
+    err = capsys.readouterr().err
+    assert "skipped unreadable" in err
+    assert "UnusedMod" in err
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    assert _run(lab, "enable", "UnusedMod") == 1
+    assert "no readable filelist.xml" in capsys.readouterr().out
+
+
+def test_a_read_error_is_a_message_not_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    capsys.readouterr()
+
+    with monkeypatch.context() as patched:
+
+        def no_access(path: Path) -> bool:
+            raise PermissionError(errno.EACCES, "denied", str(path))
+
+        patched.setattr(modfiles, "is_junction", no_access)
+        assert _run(lab, "status") == 2
+        assert "denied" in capsys.readouterr().err
+
+    real_read = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if (lab.state / "backups") in path.parents:
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        return real_read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert _run(lab, "restore", "--yes") == 1
+    captured = capsys.readouterr()
+    assert "denied" in captured.out + captured.err
+
+
+# --- The running check -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("output", "running"),
+    [
+        (b"INFO: nichts wird ausgef\x81hrt\n", False),
+        (b"zz\x81q.exe\nBarotrauma.exe\n", True),
+    ],
+)
+def test_game_running_survives_bytes_that_do_not_decode(
+    monkeypatch: pytest.MonkeyPatch, output: bytes, running: bool
+) -> None:
+    """tasklist writes the OEM code page, where the ANSI one may have no such byte."""
+    real_run = subprocess.run
+
+    def run(_cmd: list[str], **kwargs: object) -> object:
+        code = f"import sys; sys.stdout.buffer.write({output!r})"
+        return real_run([sys.executable, "-c", code], **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(modlist.subprocess, "run", run)
+    assert modlist.game_running() is running
+
+
+@pytest.mark.parametrize(
+    ("listed", "running"),
+    [
+        ("bash\nBarotrauma\n", True),
+        ("wineserver\nBarotrauma.exe\n", True),
+        ("barotrauma-helper\n", False),
+    ],
+)
+def test_game_running_off_windows_knows_proton(
+    monkeypatch: pytest.MonkeyPatch, listed: str, running: bool
+) -> None:
+    def fake_run(cmd: list[str], **_kwargs: object) -> object:
+        assert cmd[0] == "ps"
+        return subprocess.CompletedProcess(cmd, 0, stdout=listed, stderr="")
+
+    monkeypatch.setattr(modlist, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(modlist.subprocess, "run", fake_run)
+    assert modlist.game_running() is running
+
+
+def test_status_says_when_the_running_check_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+
+    def flags() -> tuple[object, object]:
+        modlist.main(["status", "--json", *lab.base_args()])
+        payload = json.loads(capsys.readouterr().out)
+        return payload["gameRunning"], payload["gameRunningCheckFailed"]
+
+    def answer(code: int) -> None:
+        def fake_run(cmd: list[str], **_kwargs: object) -> object:
+            return subprocess.CompletedProcess(cmd, code, stdout="", stderr="")
+
+        monkeypatch.setattr(modlist.subprocess, "run", fake_run)
+
+    answer(0)
+    assert flags() == (False, False)
+    answer(1)
+    assert flags() == (True, True)
+    assert modlist.main(["status", *lab.base_args()]) == 0
+    assert "could not check whether Barotrauma is running" in capsys.readouterr().out
+    # An unknown state still blocks a write.
+    before = _files(lab)
+    args = ["disable", "Purple Grow Light", "--yes", *lab.base_args()]
+    assert modlist.main(args) == 1
+    assert _files(lab) == before
+
+
+# --- What the parsers take for the mod list ----------------------------------
+
+
+@pytest.mark.parametrize("gap", ["\r\n    ", " ", ""])
+def test_a_commented_out_list_is_not_the_mod_list(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], gap: str
+) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+    config = lab.game / "config_player.xml"
+    old = '<!-- <regularpackages>\r\n<package path="x" /></regularpackages> -->'
+    config.write_bytes(
+        config.read_bytes().replace(
+            b"    <regularpackages>", f"    {old}{gap}<regularpackages>".encode()
+        )
+    )
+    before = _files(lab)
+    assert _run(lab, "status") == 0
+    assert "Mod list: 6 enabled" in capsys.readouterr().out
+    assert _run(lab, "clean", "--remove", "PurpleGrowLight", "--yes") == 1
+
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    assert keys["light"] not in _order(lab)
+    args = ("enable", "Purple Grow Light", "--section", "Gear & Equipment", "--yes")
+    assert _run(lab, *args) == 0
+    assert modfiles.load_config_player(lab.game).packages[3].key == keys["light"]
+    indent = gap.split("\n")[-1]
+    start = f"{old}{gap}<regularpackages>\r\n{indent}  <!--LuaCsForBarotrauma-->\r\n"
+    assert start.encode() in _files(lab)[0]  # indented as the block, not the comment
+    head, tail = old.encode(), b"</contentpackages>"
+    assert head in _files(lab)[0]
+    assert _files(lab)[0].split(head)[0] == before[0].split(head)[0]
+    assert _files(lab)[0].split(tail)[1] == before[0].split(tail)[1]
+    if gap.startswith("\r\n"):
+        assert _files(lab) == before
+
+
+@pytest.mark.parametrize("block", ["regularpackages", "contentpackages"])
+def test_two_real_lists_stop_every_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], block: str
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    config = lab.game / "config_player.xml"
+    start = f"<{block}>".encode()
+    config.write_bytes(
+        config.read_bytes().replace(start, f"<{block}></{block}>".encode() + start, 1)
+    )
+    for command in (("status",), ("clean", "--remove", "PurpleGrowLight", "--yes")):
+        assert _run(lab, *command) == 2
+        assert f"more than one <{block}>" in capsys.readouterr().err
+    assert (lab.local / "PurpleGrowLight").is_dir()
+
+
+def test_the_selected_core_package_is_not_unused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+    config = lab.game / "config_player.xml"
+    vanilla = b"Content/ContentPackages/Vanilla.xml"
+    assert vanilla in config.read_bytes()
+    config.write_bytes(
+        config.read_bytes().replace(vanilla, keys["unused"].encode("utf-8"))
+    )
+    assert _run(lab, "status") == 0
+    out = capsys.readouterr().out
+    assert "Mod list: 6 enabled" in out
+    assert "- UnusedMod:" not in out
+    assert _run(lab, "clean") == 0
+    assert "- UnusedMod:" not in capsys.readouterr().out
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    assert "currently enabled" in capsys.readouterr().out
+    assert (lab.local / "UnusedMod").is_dir()
+
+
+def test_enable_and_swap_refuse_a_core_package(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    for folder in ("UnusedMod", "TurretAmmoOrders"):
+        filelist = lab.local / folder / "filelist.xml"
+        filelist.write_bytes(
+            filelist.read_bytes().replace(b" modversion", b' CorePackage="True" modv')
+        )
+    before = _files(lab)
+    for command in (("enable", "UnusedMod"), ("swap", "Turret Ammo Orders")):
+        assert _run(lab, *command, "--yes") == 1
+        assert "core package; select it in the game's menu" in capsys.readouterr().out
+    assert _files(lab) == before
+
+
+def test_workshop_id_zero_means_not_published(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    lab.add_workshop("555", "Zero Mod")
+    lab.add_local("ZeroMod", "Zero Mod", workshop_id="0")
+    assert _run(lab, "enable", "Zero Mod", "--workshop", "--yes") == 0
+    capsys.readouterr()
+    assert _run(lab, "enable", "Zero Mod", "--local", "--yes") == 1
+    out = capsys.readouterr().out
+    assert "already enabled (paired by name); use 'swap'" in out
+
+
+def test_status_does_not_guess_the_unused_folders_of_an_unknown_list(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    config = lab.game / "config_player.xml"
+    odd = b'<Package path="LocalMods/UnusedMod/filelist.xml" /></regularpackages>'
+    config.write_bytes(config.read_bytes().replace(b"</regularpackages>", odd))
+    assert _run(lab, "status") == 1
+    out = capsys.readouterr().out
+    assert "LocalMods not enabled: unknown" in out
+    assert "- UnusedMod:" not in out
+    assert _run(lab, "status", "--json") == 1
+    assert json.loads(capsys.readouterr().out)["unusedLocalMods"] is None
+
+
+SEPARATORS_AS_WRITTEN_BY_THE_MOD = (
+    b'\xef\xbb\xbf<?xml version="1.0" encoding="utf-8"?>\r\n'
+    b"<ModListSeparators>\r\n"
+    b'  <Separator id="0123456789abcdef0123456789abcdef" title="Tools &amp; Fixes">\r\n'
+    b'    <Mod key="LocalMods/MadeUpTool/filelist.xml" />\r\n'
+    b'    <Mod key="C:/Users/someone/AppData/Local/Daedalic Entertainment GmbH/'
+    b'Barotrauma/WorkshopMods/Installed/1000000001/filelist.xml" />\r\n'
+    b"  </Separator>\r\n"
+    b'  <Separator id="123456789abcdef0123456789abcdef0" title="Nothing Yet" '
+    b'after="C:/Users/someone/AppData/Local/Daedalic Entertainment GmbH/'
+    b'Barotrauma/WorkshopMods/Installed/1000000001/filelist.xml" />\r\n'
+    b'  <Separator id="23456789abcdef0123456789abcdef01" title="Subs" '
+    b'after="C:/Users/someone/AppData/Local/Daedalic Entertainment GmbH/'
+    b'Barotrauma/WorkshopMods/Installed/1000000001/filelist.xml">\r\n'
+    b'    <Mod key="LocalMods/Made &amp; Up Sub/filelist.xml" />\r\n'
+    b"  </Separator>\r\n"
+    b"</ModListSeparators>"
+)
+
+
+def test_separators_are_written_in_the_shape_the_mod_writes() -> None:
+    """A literal file, so the renderer is not checked against itself.
+
+    The shape is a real Enhanced Mod List 1.0.5 file's. That file had no empty section;
+    the self-closed one here is how .NET writes an element without children.
+    """
+    raw = SEPARATORS_AS_WRITTEN_BY_THE_MOD
+    doc = modfiles.parse_separators_bytes(raw)
+    assert [s.title for s in doc.separators] == [
+        "Tools & Fixes",
+        "Nothing Yet",
+        "Subs",
+    ]
+    assert modfiles.render_separators(doc.separators) == raw
+
+
+def test_names_with_dashes_leave_the_config_well_formed(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    for number, name in enumerate(("A -- B", "A---B", "Ends-")):
+        lab.add_local(f"Dash{number}", name)
+        assert _run(lab, "enable", f"Dash{number}", "--yes") == 0
+    raw = (lab.game / "config_player.xml").read_bytes()
+    comments = [
+        node.text
+        for node in ET.fromstring(
+            raw, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+        ).iter(ET.Comment)
+    ]
+    assert comments[-3:] == ["A - - B", "A- - -B", "Ends- "]
+    assert _run(lab, "status") == 0
+
+
+# --- Selectors that must stop ------------------------------------------------
+
+
+def _refused(
+    lab: ModLab, capsys: pytest.CaptureFixture[str], *command: str
+) -> list[str]:
+    """Run a command that has to stop, check it wrote nothing, and return the reasons."""
+    before = _files(lab)
+    capsys.readouterr()
+    assert _run(lab, *command, "--yes") == 1, command
+    assert _files(lab) == before
+    return [ln for ln in capsys.readouterr().out.splitlines() if "STOP:" in ln]
+
+
+def _enable_both_turret_copies(lab: ModLab) -> dict[str, str]:
+    """Put both copies of one mod in the list, as only a hand edit can."""
+    keys = _seed_standard(lab)
+    both = [keys["turret_ws"], keys["turret_loc"]]
+    lab.write_config([(k, "Turret Ammo Orders") for k in both])
+    lab.write_separators([modfiles.Separator(id="1", title="All", mods=both)])
+    return keys
+
+
+def test_a_workshop_id_stops_when_both_copies_are_enabled(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    keys = _enable_both_turret_copies(lab)
+    for command in ("disable", "swap"):
+        (stop,) = _refused(lab, capsys, command, "3856929854")
+        assert "matches several enabled mods" in stop
+        assert keys["turret_ws"] in stop
+        assert keys["turret_loc"] in stop
+    assert _run(lab, "disable", keys["turret_loc"], "--yes") == 0
+    assert _order(lab) == [keys["turret_ws"]]
+
+
+def test_a_workshop_id_of_two_installed_copies_names_neither(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+    catalog = modfiles.build_catalog(lab.game, lab.data)
+    mod, error = modfiles.resolve_installed_selector(catalog, "3856929854")
+    assert mod is None
+    assert error is not None
+    assert keys["turret_ws"] in error
+    assert keys["turret_loc"] in error
+
+
+def test_enable_stops_say_when_the_pair_is_by_name_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    (stop,) = _refused(lab, capsys, "enable", "Name Matched Mod")
+    assert "--local or --workshop" in stop
+    assert "paired by name" in stop
+    assert _run(lab, "enable", "Name Matched Mod", "--workshop", "--yes") == 0
+    (stop,) = _refused(lab, capsys, "enable", "Name Matched Mod")
+    assert "already enabled" in stop
+    assert "paired by name" in stop
+
+    (stop,) = _refused(lab, capsys, "enable", "Turret Ammo Orders")
+    assert "by name" not in stop
+    assert _run(lab, "disable", "Turret Ammo Orders", "--yes") == 0
+    (stop,) = _refused(lab, capsys, "enable", "Turret Ammo Orders")
+    assert "--local or --workshop" in stop
+    assert "by name" not in stop
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        (("disable", "Same Name"), "matches several enabled mods"),
+        (("disable", "777"), "matches several enabled mods"),
+        (("move", "Nobody", "--after", "TwinA"), "no enabled mod matches"),
+        (("swap", "Nobody"), "no enabled mod matches"),
+        (("enable", "Spare", "--section", "Shared"), "matches several sections"),
+        (("enable", "Spare", "--section", "sha red"), "matches several sections"),
+        (("enable", "Spare", "--section", "None"), "no section matches (available: "),
+        (("enable", "Spare", "--section", " "), "empty section title"),
+        (("enable", "Spare", "--after", "Nobody"), "--after: 'Nobody': no enabled"),
+        (("enable", "Spare", "--before", "Nobody"), "--before: 'Nobody': no enabled"),
+        (("move", "TwinA", "--section", "Shared"), "matches several sections"),
+        (("move", "TwinA", "--after", "Nobody"), "--after: 'Nobody': no enabled"),
+        (("move", "TwinA", "--before", "Nobody"), "--before: 'Nobody': no enabled"),
+        (("move", "TwinA", "--before", "TwinA"), "before itself"),
+    ],
+)
+def test_an_unclear_mod_section_or_anchor_stops(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: tuple[str, ...],
+    reason: str,
+) -> None:
+    lab = ModLab(tmp_path)
+    a, b = (
+        lab.add_local(n, "Same Name", workshop_id="777") for n in ("TwinA", "TwinB")
+    )
+    lab.add_local("Spare", "Spare")
+    lab.write_config([(a, "Same Name"), (b, "Same Name")])
+    lab.write_separators(
+        [
+            modfiles.Separator(id="1", title="Shared", mods=[a]),
+            modfiles.Separator(id="2", title="Shared", after=a, mods=[b]),
+        ]
+    )
+    (stop,) = _refused(lab, capsys, *command)
+    assert reason in stop
+
+
+def test_a_section_title_may_be_typed_loosely(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+    args = ("enable", "UnusedMod", "--section", "gear and equipment")
+    assert _run(lab, *args) == 1
+    args = ("enable", "UnusedMod", "--section", "gear equipment", "--yes")
+    assert _run(lab, *args) == 0
+    assert _sections(lab)[2].mods == [keys["light"], keys["unused"]]
+
+
+@pytest.mark.parametrize("text", [None, "<contentpackage name="])
+def test_enable_refuses_a_folder_without_a_readable_filelist(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str | None
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    filelist = lab.local / "UnusedMod" / "filelist.xml"
+    filelist.unlink()
+    if text is not None:
+        filelist.write_text(text, encoding="utf-8")
+    (stop,) = _refused(lab, capsys, "enable", "UnusedMod")
+    assert "no readable filelist.xml" in stop
+
+
+def test_swap_refusals(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+    (stop,) = _refused(lab, capsys, "swap", "Home & Harbor Expansion")
+    assert "cannot be swapped" in stop
+
+    second = lab.add_local("TurretCopy", "Turret Copy", workshop_id="3856929854")
+    (stop,) = _refused(lab, capsys, "swap", keys["turret_ws"])
+    assert "matches several local twins" in stop
+    assert second in stop
+    shutil.rmtree(lab.local / "TurretCopy")
+
+    assert _run(lab, "swap", "Turret Ammo Orders", "--yes") == 0
+    (lab.workshop / "3856929854" / "filelist.xml").unlink()
+    (stop,) = _refused(lab, capsys, "swap", "TurretAmmoOrders")
+    assert "has no readable filelist.xml" in stop
+
+
+def test_swap_refuses_when_both_copies_are_enabled(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    keys = _enable_both_turret_copies(lab)
+    (stop,) = _refused(lab, capsys, "swap", keys["turret_loc"])
+    assert "both copies of Turret Ammo Orders are already enabled" in stop
+
+
+# --- Placement and sections --------------------------------------------------
+
+
+def _headers(out: str) -> list[tuple[str, list[str]]]:
+    """Return each "== header" of the status text with the mods printed under it."""
+    groups: list[tuple[str, list[str]]] = []
+    for line in out.splitlines():
+        if line.startswith("== "):
+            groups.append((line[3:], []))
+        elif found := re.match(r"\s+\d+\. \[\w+\] (.+?) \[", line):
+            groups[-1][1].append(found.group(1))
+    return groups
+
+
+def _lettered(lab: ModLab, letters: str) -> list[str]:
+    """Install and enable one local mod per letter, named after it, in that order."""
+    keys = [lab.add_local(letter, letter) for letter in letters]
+    lab.write_config(list(zip(keys, letters)))
+    return keys
+
+
+def test_status_groups_the_mods_by_section(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _top, u, a, b, c = _lettered(lab, "TUABC")
+    lab.write_separators(
+        [
+            modfiles.Separator(id="1", title="One", after=u, mods=[a]),
+            modfiles.Separator(id="2", title="Bare", after=a),
+            modfiles.Separator(id="3", title="Two", after=a, mods=[b, c]),
+            modfiles.Separator(id="4", title="Last", after=c),
+        ]
+    )
+    assert _run(lab, "status") == 0
+    assert _headers(capsys.readouterr().out) == [
+        ("(above first separator)", ["T", "U"]),
+        ("One", ["A"]),
+        ("Bare (empty)", []),
+        ("Two", ["B", "C"]),
+        ("Last (empty)", []),
+    ]
+    assert _run(lab, "status", "--json") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [(m["name"], m["section"]) for m in payload["enabled"]] == [
+        ("T", None),
+        ("U", None),
+        ("A", "One"),
+        ("B", "Two"),
+        ("C", "Two"),
+    ]
+    assert payload["sections"][1:3] == [
+        {"id": "2", "title": "Bare", "after": a, "mods": []},
+        {"id": "3", "title": "Two", "after": a, "mods": [b, c]},
+    ]
+
+
+def test_status_prints_one_header_over_mods_in_no_section(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    a = _lettered(lab, "ABC")[0]
+    lab.write_separators([modfiles.Separator(id="1", title="One", mods=[a])])
+    assert _run(lab, "status") == 1
+    assert _headers(capsys.readouterr().out) == [
+        ("One", ["A"]),
+        ("(no section)", ["B", "C"]),
+    ]
+
+
+def test_sections_that_share_a_title_are_told_apart(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    a, b, c = _lettered(lab, "ABC")
+    lab.write_separators(
+        [
+            modfiles.Separator(id="1", title="New", mods=[a, b]),
+            modfiles.Separator(id="2", title="New", after=b, mods=[c]),
+        ]
+    )
+    assert _run(lab, "status") == 0
+    assert _headers(capsys.readouterr().out) == [("New", ["A", "B"]), ("New", ["C"])]
+
+    assert _run(lab, "move", "B", "--before", "C", "--yes") == 0
+    assert "nothing was written" not in capsys.readouterr().out
+    assert [s.mods for s in _sections(lab)] == [[a], [b, c]]
+    assert _order(lab) == [a, b, c]
+    assert _run(lab, "move", "B", "--before", "C", "--yes") == 0
+    assert "nothing was written" in capsys.readouterr().out
+
+
+def test_disable_and_reenable_the_first_mod_of_the_list(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    before = _files(lab)
+    assert _run(lab, "disable", "LuaCsForBarotrauma", "--yes") == 0
+    args = ("enable", "LuaCsForBarotrauma", "--section", "Framework & Performance")
+    assert _run(lab, *args, "--yes") == 0
+    assert _files(lab) == before
+
+
+def test_enable_into_an_empty_section_without_a_usable_after(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    a, b, c = _lettered(lab, "ABC")
+    spare = lab.add_local("Spare", "Spare")
+    lab.write_separators(
+        [
+            modfiles.Separator(id="1", title="One", mods=[a, b]),
+            modfiles.Separator(id="2", title="Bare"),
+            modfiles.Separator(id="3", title="Three", after=b, mods=[c]),
+        ]
+    )
+    assert _run(lab, "enable", "Spare", "--section", "Bare", "--yes") == 0
+    assert _order(lab) == [a, b, spare, c]
+    assert [s.mods for s in _sections(lab)] == [[a, b], [spare], [c]]
+
+
+@pytest.mark.parametrize(
+    ("place", "spot"), [("--after", 1), ("--before", 0), (None, 2)]
+)
+def test_enable_next_to_a_mod_above_the_first_separator(
+    tmp_path: Path, place: str | None, spot: int
+) -> None:
+    lab = ModLab(tmp_path)
+    t, a = _lettered(lab, "TA")
+    spare = lab.add_local("Spare", "Spare")
+    lab.write_separators([modfiles.Separator(id="1", title="One", after=t, mods=[a])])
+    args = (place, "T") if place else ()
+    assert _run(lab, "enable", "Spare", *args, "--yes") == 0
+    assert _order(lab).index(spare) == spot
+    (section,) = _sections(lab)
+    assert section.mods == ([a] if place else [a, spare])
+    assert section.after == _order(lab)[_order(lab).index(a) - 1]
+    assert _run(lab, "status") == 0
+
+
+@pytest.mark.parametrize(("place", "spot"), [("--after", 1), ("--before", 0)])
+def test_enable_next_to_a_mod_without_separators(
+    tmp_path: Path, place: str, spot: int
+) -> None:
+    lab = ModLab(tmp_path)
+    _lettered(lab, "AB")
+    spare = lab.add_local("Spare", "Spare")
+    assert _run(lab, "enable", "Spare", place, "A", "--yes") == 0
+    assert _order(lab).index(spare) == spot
+
+
+def test_enable_into_an_empty_list_joins_the_last_section(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    lab.write_config([])
+    spare = lab.add_local("Spare", "Spare")
+    lab.write_separators([modfiles.Separator(id=n, title=f"S{n}") for n in ("1", "2")])
+    assert _run(lab, "enable", "Spare", "--yes") == 0
+    assert _order(lab) == [spare]
+    assert [s.mods for s in _sections(lab)] == [[], [spare]]
+
+
+def _other_spelling(key: str) -> str:
+    return key.replace("/", "\\")
+
+
+def test_a_stale_key_in_another_spelling_does_not_block_an_edit(
+    tmp_path: Path,
+) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+    seps = _sections(lab)
+    seps[0].mods += [
+        _other_spelling(keys["unused"]),
+        _other_spelling(keys["turret_loc"]),
+    ]
+    lab.write_separators(seps)
+    args = ("enable", "UnusedMod", "--section", "Gear & Equipment", "--yes")
+    assert _run(lab, *args) == 0
+    assert _run(lab, "swap", "Turret Ammo Orders", "--yes") == 0
+    assert _sections(lab)[0].mods == [keys["lua"]]
+    assert _run(lab, "status") == 0
+
+
+def test_disable_drops_the_key_in_any_spelling(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    t, a = _lettered(lab, "TA")
+    lab.write_separators(
+        [modfiles.Separator(id="1", title="One", after=t, mods=[_other_spelling(t), a])]
+    )
+    assert _run(lab, "disable", "T", "--yes") == 0
+    assert _sections(lab)[0].mods == [a]
+
+
+# --- Profiles: refusals, plan, the replaced copy -----------------------------
+
+
+@pytest.mark.parametrize("text", [None, "<contentpackage name="])
+def test_a_mod_with_no_readable_filelist_blocks_profiles(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str | None
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    assert _run(lab, "profile", "save", "good", "--yes") == 0
+    good = (lab.state / "profiles" / "good.json").read_bytes()
+    filelist = lab.local / "PurpleGrowLight" / "filelist.xml"
+    filelist.unlink()
+    if text is not None:
+        filelist.write_text(text, encoding="utf-8")
+    capsys.readouterr()
+
+    assert _run(lab, "status") == 1
+    (problem,) = [ln for ln in capsys.readouterr().out.splitlines() if "PROBLEM" in ln]
+    assert "PurpleGrowLight" in problem
+    for command in ("save", "apply"):
+        (stop,) = _refused(lab, capsys, "profile", command, "good")
+        assert "PurpleGrowLight" in stop
+    assert (lab.state / "profiles" / "good.json").read_bytes() == good
+    assert len(list((lab.state / "profiles").iterdir())) == 1
+
+    # Turning the broken mod off is how the list gets repaired.
+    assert _run(lab, "disable", "PurpleGrowLight", "--yes") == 0
+    assert _run(lab, "status") == 0
+
+
+def test_profile_apply_plan_shows_the_section_changes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    a, b, c, d = _lettered(lab, "ABCD")
+    lab.write_separators(
+        [
+            modfiles.Separator(id="1", title="Kept", mods=[a, b]),
+            modfiles.Separator(id="2", title="Better Name", after=b, mods=[c]),
+            modfiles.Separator(id="3", title="Brand New", after=c, mods=[d]),
+        ]
+    )
+    assert _run(lab, "profile", "save", "target", "--yes") == 0
+    lab.write_separators(
+        [
+            modfiles.Separator(id="1", title="Kept", mods=[a]),
+            modfiles.Separator(id="2", title="Old Name", after=a, mods=[b, c]),
+            modfiles.Separator(id="9", title="Dropped", after=c, mods=[d]),
+        ]
+    )
+    capsys.readouterr()
+    assert _run(lab, "profile", "apply", "target") == 0
+    plan = [ln.strip() for ln in capsys.readouterr().out.splitlines()]
+    assert "packages:  4 -> 4 (+0 / -0)" in plan
+    assert "section added:   'Brand New'" in plan
+    assert "section removed: 'Dropped'" in plan
+    assert "section renamed: 'Old Name' -> 'Better Name'" in plan
+    assert "B: section 'Old Name' -> 'Kept'" in plan
+    assert "D: section 'Dropped' -> 'Brand New'" in plan
+    assert not [ln for ln in plan if ln.startswith(("A:", "C:"))]
+
+    assert _run(lab, "profile", "apply", "target", "--yes") == 0
+    capsys.readouterr()
+    assert _run(lab, "profile", "apply", "target") == 0
+    assert "section" not in capsys.readouterr().out.replace("3 sections", "")
+
+
+def test_profile_apply_plan_never_hides_a_separator_rewrite(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    (a,) = _lettered(lab, "A")
+    bare = [modfiles.Separator(id=n, title=f"S{n}", after=a) for n in ("2", "3")]
+    first = modfiles.Separator(id="1", title="S1", mods=[a])
+    lab.write_separators([first, *bare])
+    assert _run(lab, "profile", "save", "p", "--yes") == 0
+    lab.write_separators([first, *reversed(bare)])
+    capsys.readouterr()
+    assert _run(lab, "profile", "apply", "p") == 0
+    assert "order of the sections" in capsys.readouterr().out
+    first.mods.append("LocalMods/Gone/filelist.xml")
+    lab.write_separators([first, *bare])
+    assert _run(lab, "profile", "apply", "p") == 0
+    assert "only disabled mods, fallback positions" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "moved"),
+    [
+        (["A 1", "B 2", "C 3"], ["A 1", "B 9", "C 3"], False),
+        (["T 1", "U 2"], ["U 2", "T 9"], True),
+    ],
+)
+def test_profile_apply_plan_knows_a_recreated_section_by_its_title(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    old: list[str],
+    new: list[str],
+    moved: bool,
+) -> None:
+    """A section made again has a new id, which says nothing about the order."""
+    lab = ModLab(tmp_path)
+    lab.write_config([])
+
+    def write(sections: list[str]) -> None:
+        pairs = [text.split() for text in sections]
+        lab.write_separators([modfiles.Separator(id=i, title=t) for t, i in pairs])
+
+    write(new)
+    assert _run(lab, "profile", "save", "p", "--yes") == 0
+    write(old)
+    capsys.readouterr()
+    assert _run(lab, "profile", "apply", "p") == 0
+    out = capsys.readouterr().out
+    assert ("order of the sections" in out) is moved
+    assert "section added" not in out
+
+
+def test_saving_over_a_profile_keeps_the_replaced_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    folder = lab.state / "profiles"
+    assert _run(lab, "profile", "save", "main", "--yes") == 0
+    assert "main.previous.json" not in capsys.readouterr().out
+    first = (folder / "main.json").read_bytes()
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    capsys.readouterr()
+    assert _run(lab, "profile", "save", "main") == 0
+    assert "main.previous.json" in capsys.readouterr().out
+    assert not (folder / "main.previous.json").exists()
+    assert _run(lab, "profile", "save", "main", "--yes") == 0
+    assert (folder / "main.previous.json").read_bytes() == first
+    second = (folder / "main.json").read_bytes()
+    assert _run(lab, "profile", "save", "main", "--yes") == 0
+    assert (folder / "main.previous.json").read_bytes() == second  # one level
+
+    capsys.readouterr()
+    assert _run(lab, "profile", "list") == 0
+    out = capsys.readouterr().out
+    assert "(1):" in out
+    assert "previous" not in out
+    assert _run(lab, "clean") == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        (None, "no profile named 'p'"),
+        ("{", "cannot read profile"),
+        ("[]", "invalid format"),
+        ('{"packages": {}}', "invalid format"),
+        ('{"packages": [{"name": "x"}]}', "invalid package entry"),
+        ('{"packages": [], "separators": 5}', "must be a list or null"),
+        ('{"packages": [], "separators": [1]}', "invalid separator entry"),
+        ('{"packages": [], "separators": [{"mods": [1]}]}', "invalid separator mods"),
+    ],
+)
+def test_a_missing_or_malformed_profile_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str | None, shown: str
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    if text is not None:
+        (lab.state / "profiles").mkdir()
+        (lab.state / "profiles" / "p.json").write_text(text, encoding="utf-8")
+    assert _run(lab, "profile", "show", "p") == 1
+    assert shown in capsys.readouterr().err
+    (stop,) = _refused(lab, capsys, "profile", "apply", "p")
+    assert shown in stop
+
+
+def test_profile_show_with_unsectioned_mods_and_without_separators(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    t, a = _lettered(lab, "TA")
+    lab.write_separators([modfiles.Separator(id="1", title="One", after=t, mods=[a])])
+    assert _run(lab, "profile", "save", "grouped", "--yes") == 0
+    (lab.sep_dir / "Separators.xml").unlink()
+    assert _run(lab, "profile", "save", "flat", "--yes") == 0
+    capsys.readouterr()
+
+    assert _run(lab, "profile", "show", "grouped") == 0
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "== One",
+        f"  - A ({a})",
+        "== (not in any separator)",
+        f"  - T ({t})",
+    ]
+    assert _run(lab, "profile", "show", "flat") == 0
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        f"   1. T ({t})",
+        f"   2. A ({a})",
+    ]
+
+
+def test_profile_with_separators_applies_without_the_separator_mod(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+    assert _run(lab, "profile", "save", "main", "--yes") == 0
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    (lab.sep_dir / "Separators.xml").unlink()
+    capsys.readouterr()
+    assert _run(lab, "profile", "apply", "main", "--yes") == 0
+    assert "only config_player.xml will be changed" in capsys.readouterr().out
+    assert keys["light"] in _order(lab)
+    assert not (lab.sep_dir / "Separators.xml").exists()
+
+
+# --- Files that change between the plan and the write ------------------------
+
+
+@pytest.mark.parametrize(
+    ("command", "changed"),
+    [
+        (("clean", "--remove", "UnusedMod"), "config_player.xml"),
+        (("profile", "save", "late"), "config_player.xml"),
+        (("profile", "save", "late"), "Separators.xml"),
+    ],
+)
+def test_clean_and_profile_save_notice_the_games_exit_save(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: tuple[str, ...],
+    changed: str,
+) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+
+    def exits_now() -> bool:
+        if changed == "config_player.xml":
+            lab.write_config([(keys["unused"], "Unused Mod")])
+        else:
+            lab.write_separators([])
+        return False
+
+    code = modlist.main(
+        [*command, "--yes", *lab.base_args()],
+        is_game_running=exits_now,
+        now_fn=lab.next_time,
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "changed on disk" in err
+    assert changed in err
+    assert (lab.local / "UnusedMod").is_dir()
+    assert list(lab.state.rglob("*.json")) == []
+
+
+@pytest.mark.parametrize("when", ["during the copy", "after its digest"])
+@pytest.mark.parametrize("name", ["late.txt", "Items/item.xml"])
+def test_clean_across_drives_keeps_what_was_written_meanwhile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    when: str,
+    name: str,
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    source = lab.local / "UnusedMod"
+    for path in source.rglob("*.xml"):
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+    real_copytree, real_digests = shutil.copytree, modops._digests
+
+    def copytree(src: Path, dst: Path, *args: object, **kwargs: object) -> None:
+        real_copytree(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+        if when == "during the copy" and Path(src) == source:
+            (source / name).write_bytes(b"<Later />")
+
+    def digests(folder: Path, names: object) -> dict[str, str]:
+        found = real_digests(folder, names)  # type: ignore[arg-type]
+        if when == "after its digest" and folder == source:
+            (source / name).write_bytes(b"<Later />")
+        return found
+
+    monkeypatch.setattr(shutil, "copytree", copytree)
+    monkeypatch.setattr(modops, "_digests", digests)
+    _across_drives(monkeypatch, lab)
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    assert "the original was left in place" in capsys.readouterr().err
+    assert (source / name).read_bytes() == b"<Later />"
+    assert (source / "filelist.xml").is_file()
+
+
+def test_clean_across_drives_says_when_the_original_could_not_be_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+
+    def rmtree(path: Path) -> None:
+        raise PermissionError(errno.EACCES, "in use", str(path))
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    _across_drives(monkeypatch, lab)
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    err = capsys.readouterr().err
+    assert "copied whole to" in err
+    assert "could not be cleared" in err
+    (batch,) = (lab.state / "removed").iterdir()
+    assert (batch / "UnusedMod/Items/item.xml").read_bytes() == b"<Items />"
+
+
+# --- Writes that fail half way, and what is said afterwards ------------------
+
+
+def test_success_names_only_the_files_that_were_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    assert (
+        "verified: 5 enabled packages, "
+        "config_player.xml and Separators.xml read back as written"
+    ) in capsys.readouterr().out
+    (lab.sep_dir / "Separators.xml").unlink()
+    assert _run(lab, "disable", "Sonar Hotkeys", "--yes") == 0
+    assert (
+        "verified: 4 enabled packages, config_player.xml read back as written"
+    ) in capsys.readouterr().out
+
+
+def test_a_failed_rollback_names_the_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    before = _files(lab)
+
+    def writer(path: Path, data: bytes) -> None:
+        if path.name == "Separators.xml":
+            raise OSError("disk full")
+        path.write_bytes(data)
+
+    def no_write(_path: Path, _data: bytes) -> None:
+        raise OSError("still full")
+
+    monkeypatch.setattr(modops, "write_bytes_atomic", no_write)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes", writer=writer) == 1
+    err = capsys.readouterr().err
+    (backup,) = modops.list_backups(lab.state)
+    assert "disk full" in err
+    assert "rollback failed (still full)" in err
+    assert str(backup.path) in err
+    assert (backup.path / "config_player.xml").read_bytes() == before[0]
+
+
+def test_rollback_removes_a_file_that_was_not_there_before(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    config = (lab.game / "config_player.xml").read_bytes()
+    separators = lab.sep_dir / "Separators.xml"
+    separators.unlink()
+
+    def interrupted(path: Path, data: bytes) -> None:
+        modops.write_bytes_atomic(path, data)
+        if path == separators:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(lab, "restore", "--yes", writer=interrupted)
+    assert not separators.exists()
+    assert (lab.game / "config_player.xml").read_bytes() == config
+
+
+def test_a_check_that_fails_after_the_write_says_the_write_landed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    keys = _seed_standard(lab)
+    real_catalog = modfiles.build_catalog
+    calls: list[Path] = []
+
+    def build_catalog(game_dir: Path, data_dir: Path) -> modfiles.ModCatalog:
+        calls.append(game_dir)
+        if len(calls) == 2:
+            raise PermissionError(errno.EACCES, "denied", str(data_dir))
+        return real_catalog(game_dir, data_dir)
+
+    monkeypatch.setattr(modfiles, "build_catalog", build_catalog)
+    assert _run(lab, "swap", "Turret Ammo Orders", "--yes") == 1
+    err = capsys.readouterr().err
+    assert keys["turret_loc"] in _order(lab)
+    (backup,) = modops.list_backups(lab.state)
+    assert "were written" in err
+    assert "denied" in err
+    assert str(backup.path) in err
+    assert "status" in err
+
+
+def test_restore_of_the_config_alone_leaves_a_damaged_separators_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    separators = lab.sep_dir / "Separators.xml"
+    separators.unlink()
+    config = (lab.game / "config_player.xml").read_bytes()
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    separators.write_text("<half", encoding="utf-8")
+    capsys.readouterr()
+    assert _run(lab, "restore", "--yes") == 0
+    out = capsys.readouterr().out
+    assert "note: " in out
+    assert "is not valid XML" in out
+    assert (lab.game / "config_player.xml").read_bytes() == config
+    assert separators.read_text(encoding="utf-8") == "<half"
+
+
+# --- Backups: which one, whose, in what order --------------------------------
+
+
+def test_restore_and_pruning_keep_to_this_install(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab, other = ModLab(tmp_path / "mine"), ModLab(tmp_path / "other")
+    other.state = lab.state
+    for one in (lab, other):
+        _seed_standard(one)
+    before = _files(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    changed = _files(lab)
+    for _ in range(5):
+        other.next_time()
+    assert _run(other, "disable", "Sonar Hotkeys", "--yes") == 0
+    theirs, mine = (b.timestamp for b in modops.list_backups(lab.state))
+
+    (stop,) = _refused(lab, capsys, "restore", theirs)
+    assert "another install" in stop
+    assert str(other.game) in stop
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) == before
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) == changed
+
+    for _ in range(modops.MAX_BACKUPS + 3):
+        modops.create_backup(
+            other.state,
+            other.game / "config_player.xml",
+            other.sep_dir / "Separators.xml",
+            reason="fill",
+            now=other.next_time(),
+        )
+    names = [b.timestamp for b in modops.list_backups(lab.state)]
+    assert mine in names
+    assert len(names) == modops.MAX_BACKUPS + 3  # this install's three stay
+    capsys.readouterr()
+    assert _run(lab, "backups", "list") == 0
+    lines = capsys.readouterr().out.splitlines()[1:]
+    assert sum("other install" in ln for ln in lines) == modops.MAX_BACKUPS
+
+
+def test_a_backup_that_does_not_say_whose_it_is_is_never_picked_unasked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    before = _files(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    (backup,) = modops.list_backups(lab.state)
+    (backup.path / "meta.json").write_text("{", encoding="utf-8")
+    (stop,) = _refused(lab, capsys, "restore")
+    assert "no backup" in stop
+    assert _run(lab, "restore", backup.timestamp, "--yes") == 0
+    assert "does not say which install" in capsys.readouterr().out
+    assert _files(lab) == before
+
+
+def test_restore_of_a_deleted_config_and_again(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    before = _files(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    (lab.game / "config_player.xml").unlink()
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) == before
+    capsys.readouterr()
+
+    assert _run(lab, "backups", "list") == 0
+    newest, oldest = capsys.readouterr().out.splitlines()[1:]
+    assert "[Separators.xml]" in newest
+    assert "[config_player.xml, Separators.xml]" in oldest
+    without_config = modops.list_backups(lab.state)[0].timestamp
+    (stop,) = _refused(lab, capsys, "restore", without_config)
+    assert "is missing config_player.xml" in stop
+    assert _run(lab, "restore", "--yes") == 0
+    assert f"skipped {without_config}" in capsys.readouterr().out
+    assert _files(lab) == before
+
+
+@pytest.mark.parametrize("name", ["config_player.xml", "Separators.xml"])
+def test_restore_refuses_a_damaged_backup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    (backup,) = modops.list_backups(lab.state)
+    (backup.path / name).write_text("<half", encoding="utf-8")
+    (stop,) = _refused(lab, capsys, "restore")
+    assert f"{name} invalid" in stop
+
+
+def test_backups_in_the_repeated_daylight_saving_hour_keep_their_order(
+    tmp_path: Path,
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+
+    def disable(mod: str, at: str) -> None:
+        code = modlist.main(
+            ["disable", mod, "--yes", *lab.base_args()],
+            is_game_running=lambda: False,
+            now_fn=lambda: datetime.fromisoformat(at),
+        )
+        assert code == 0
+
+    disable("Purple Grow Light", "2026-11-01T01:50:00-04:00")
+    between = _files(lab)
+    disable("Sonar Hotkeys", "2026-11-01T01:10:00-05:00")  # 20 minutes later
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) == between
+
+
+def test_pruning_never_takes_the_backup_just_made(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    config, separators = lab.game / "config_player.xml", lab.sep_dir / "Separators.xml"
+    times = [lab.next_time() for _ in range(modops.MAX_BACKUPS + 1)]
+    made = [
+        modops.create_backup(lab.state, config, separators, reason="r", now=now)
+        for now in (*times[1:], times[0])  # the clock was set back before the last one
+    ]
+    assert made[-1].is_dir()
+    assert not made[0].exists()
+    assert len(modops.list_backups(lab.state)) == modops.MAX_BACKUPS
+
+
+def test_two_writes_in_one_second_make_two_backups(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    now = lab.next_time()
+    lab.next_time = lambda: now  # type: ignore[method-assign]
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    between = _files(lab)
+    assert _run(lab, "disable", "Sonar Hotkeys", "--yes") == 0
+    second, first = (b.timestamp for b in modops.list_backups(lab.state))
+    assert second == f"{first}-01"
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) == between
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_a_write_keeps_the_mode_of_the_file(tmp_path: Path) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    paths = (lab.game / "config_player.xml", lab.sep_dir / "Separators.xml")
+    for path, mode in zip(paths, (0o644, 0o664)):
+        path.chmod(mode)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    assert [path.stat().st_mode & 0o777 for path in paths] == [0o644, 0o664]

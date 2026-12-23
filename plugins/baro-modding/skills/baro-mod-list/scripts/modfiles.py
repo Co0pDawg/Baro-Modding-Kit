@@ -32,16 +32,17 @@ _WORKSHOP_KEY = re.compile(
 _LOCAL_KEY = re.compile(r"^localmods/([^/]+)/filelist\.xml$", re.IGNORECASE)
 _DLC_KEY = re.compile(r"^dlc/([^/]+)/filelist\.xml$", re.IGNORECASE)
 
+_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _CONTENTPACKAGES_RE = re.compile(
     r"<contentpackages\b[^>]*>.*?</contentpackages>",
     re.DOTALL,
 )
 _REGULARPACKAGES_RE = re.compile(
-    r"(?P<indent>[ \t]*)(?P<block>"
     r"<regularpackages\b[^>]*>(?P<body>.*?)</regularpackages>"
-    r"|<regularpackages\b[^>]*/\s*>)",
+    r"|<regularpackages\b[^>]*/\s*>",
     re.DOTALL,
 )
+_COREPACKAGE_RE = re.compile(r"<corepackage\b(?P<attrs>[^>]*)>")
 _ENTRY_TOKEN_RE = re.compile(
     r"<!--(?P<comment>.*?)-->"
     r"|<package\b(?P<attrs>[^>]*?)(?:/>|>\s*</package>)",
@@ -115,7 +116,8 @@ def resolve_paths(
 ) -> ConfigData:
     """Resolve gameDir, dataDir and stateDir from CLI flags and config.json.
 
-    Raises ModListError when gameDir cannot be resolved or the config file is invalid.
+    gameDir falls back to the BAROTRAUMA_DIR environment variable. Raises ModListError when
+    gameDir cannot be resolved, dataDir does not exist or the config file is invalid.
     """
     cfg_path = config_path or default_config_path()
     raw_cfg: dict[str, object] = {}
@@ -141,17 +143,27 @@ def resolve_paths(
             raise ModListError(f"{cfg_path}: {key} must be a non-empty path or null")
         return val
 
-    resolved_game = str(game_dir) if game_dir is not None else _opt_str("gameDir")
+    resolved_game = (
+        str(game_dir)
+        if game_dir is not None
+        else (_opt_str("gameDir") or os.environ.get("BAROTRAUMA_DIR", "").strip())
+    )
     if not resolved_game:
         raise ModListError(
             f"no gameDir: copy config.example.json to {cfg_path} and set gameDir there, "
-            "or pass --game-dir"
+            "pass --game-dir, or set BAROTRAUMA_DIR"
         )
     resolved_data = (
         str(data_dir)
         if data_dir is not None
         else (_opt_str("dataDir") or str(default_data_dir()))
     )
+    if not Path(resolved_data).is_dir():
+        # Going on would edit config_player.xml and leave Separators.xml behind.
+        raise ModListError(
+            f"dataDir does not exist: {resolved_data} (set dataDir in {cfg_path} to "
+            "Barotrauma's user data folder, null for the default, or pass --data-dir)"
+        )
     resolved_state = (
         str(state_dir)
         if state_dir is not None
@@ -282,6 +294,7 @@ class ConfigPlayerDoc:
     indent: str
     was_self_closing: bool
     packages: list[PackageEntry]
+    core_key: str | None = None  # the package selected as the game's core content
     unknown: str | None = None  # what a rewrite of the block would drop
 
     @property
@@ -295,7 +308,8 @@ def parse_config_player_bytes(
 ) -> ConfigPlayerDoc:
     """Parse config_player.xml bytes, locating the <regularpackages> block for surgical rewrite.
 
-    Raises ModListError when the file is not UTF-8 or lacks <contentpackages>/<regularpackages>.
+    Raises ModListError when the file is not UTF-8, or has no or more than one
+    <contentpackages> or <regularpackages> outside of comments.
     """
     bom = raw.startswith(BOM)
     try:
@@ -303,15 +317,23 @@ def parse_config_player_bytes(
     except UnicodeDecodeError as err:
         raise ModListError(f"{path} is not valid UTF-8: {err}") from err
     eol = "\r\n" if "\r\n" in text else "\n"
-    cp = _CONTENTPACKAGES_RE.search(text)
+    # The same length, so a position found here is also the position in text.
+    live = _COMMENT_RE.sub(lambda m: "#" * len(m.group()), text)
+    for tag in ("contentpackages", "regularpackages"):
+        if len(re.findall(rf"<{tag}\b", live)) > 1:
+            raise ModListError(f"{path} has more than one <{tag}> block")
+    cp = _CONTENTPACKAGES_RE.search(live)
     if cp is None:
         raise ModListError(f"{path} has no <contentpackages> block")
-    rp = _REGULARPACKAGES_RE.search(text, cp.start(), cp.end())
+    rp = _REGULARPACKAGES_RE.search(live, cp.start(), cp.end())
     if rp is None:
         raise ModListError(f"{path} has no <regularpackages> block")
+    core = _COREPACKAGE_RE.search(live, cp.start(), cp.end())
+    core_path = _PATH_ATTR_RE.search(core.group("attrs")) if core else None
 
-    body = rp.group("body")
-    was_self_closing = body is None
+    was_self_closing = rp.group("body") is None
+    body = "" if was_self_closing else text[rp.start("body") : rp.end("body")]
+    before_block = text[: rp.start()]
     packages: list[PackageEntry] = []
     if body:
         pending_comment: str | None = None
@@ -334,12 +356,13 @@ def parse_config_player_bytes(
         bom=bom,
         eol=eol,
         text=text,
-        block_start=rp.start("block"),
-        block_end=rp.end("block"),
-        indent=rp.group("indent"),
+        block_start=rp.start(),
+        block_end=rp.end(),
+        indent=before_block[len(before_block.rstrip(" \t")) :],
         was_self_closing=was_self_closing,
         packages=packages,
-        unknown=_unknown_in_block(rp.group("block"), body or ""),
+        core_key=html.unescape(core_path.group("value")) if core_path else None,
+        unknown=_unknown_in_block(text[rp.start() : rp.end()], body),
     )
 
 
@@ -604,9 +627,28 @@ def local_folders_used(game_dir: Path, keys: Iterable[str]) -> set[str]:
 
 
 def read_filelist_attrs(path: Path) -> dict[str, str]:
-    """Read root attributes of a filelist.xml with lower-case keys."""
-    root = ET.parse(path).getroot()
+    """Read root attributes of a filelist.xml with lower-case keys.
+
+    Raises ModListError when the file cannot be read or parsed.
+    """
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError, LookupError, ValueError) as err:
+        # LookupError and ValueError: an encoding Python does not know or cannot use here.
+        raise ModListError(str(err)) from err
     return {k.lower(): v for k, v in root.attrib.items()}
+
+
+def filelist_problem(game_dir: Path, key: str) -> str | None:
+    """Return why the game could not load the package behind a key, or None."""
+    path = resolve_filelist_path(game_dir, key)
+    if not path.is_file():
+        return f"filelist missing on disk: {key} (expected {path})"
+    try:
+        read_filelist_attrs(path)
+    except ModListError as err:
+        return f"filelist cannot be read: {key} ({err})"
+    return None
 
 
 @dataclass(frozen=True)
@@ -622,6 +664,7 @@ class InstalledMod:
     workshop_id: str | None
     has_filelist: bool
     filelist_error: str | None = None
+    is_core: bool = False
     is_link: bool = False
     is_junction_link: bool = False
     link_target: str | None = None
@@ -686,11 +729,12 @@ def _scan_mod_dir(root: Path, kind: str, key_prefix: str) -> list[InstalledMod]:
             entry.name if kind == "workshop" and entry.name.isdigit() else None
         )
         has_filelist = False
+        is_core = False
         err_text: str | None = None
         if filelist.is_file():
             try:
                 attrs = read_filelist_attrs(filelist)
-            except (OSError, ET.ParseError) as err:
+            except ModListError as err:
                 err_text = str(err)
                 print(
                     f"note: skipped unreadable {filelist}: {err}",
@@ -701,8 +745,9 @@ def _scan_mod_dir(root: Path, kind: str, key_prefix: str) -> list[InstalledMod]:
                 name = attrs.get("name", "")
                 version = attrs.get("modversion", "")
                 raw_id = attrs.get("steamworkshopid", "").strip()
-                if raw_id:
+                if raw_id and raw_id != "0":  # the game writes 0 for "not published"
                     wid = raw_id
+                is_core = attrs.get("corepackage", "").strip().casefold() == "true"
         mods.append(
             InstalledMod(
                 kind=kind,
@@ -714,6 +759,7 @@ def _scan_mod_dir(root: Path, kind: str, key_prefix: str) -> list[InstalledMod]:
                 workshop_id=wid,
                 has_filelist=has_filelist,
                 filelist_error=err_text,
+                is_core=is_core,
                 is_link=sym or junction,
                 is_junction_link=junction,
                 link_target=target,
@@ -789,6 +835,7 @@ class EnabledModInfo:
     filelist_path: Path
     filelist_exists: bool
     installed: InstalledMod | None
+    section_index: int | None  # titles can repeat, so they do not identify a section
     section_title: str | None
     twins: list[TwinMatch]
 
@@ -839,7 +886,7 @@ class SeparatorCheck:
 
     problems: list[str] = field(default_factory=list)
     inactive_keys: list[tuple[str, str]] = field(default_factory=list)
-    key_to_section: dict[str, str] = field(default_factory=dict)
+    key_to_section: dict[str, int] = field(default_factory=dict)
 
 
 def find_duplicate_packages(packages: Sequence[PackageEntry]) -> list[str]:
@@ -869,7 +916,7 @@ def check_separators(
     last_enabled_label = ""
     first_sep_start: int | None = None
 
-    for sep in separators:
+    for sep_idx, sep in enumerate(separators):
         sep_enabled_indices: list[tuple[int, str]] = []
         for key in sep.mods:
             nk = normalize_key(key)
@@ -884,7 +931,7 @@ def check_separators(
                 check.inactive_keys.append((sep.title, key))
                 continue
             cfg_idx = key_to_index[key]
-            check.key_to_section.setdefault(key, sep.title)
+            check.key_to_section.setdefault(key, sep_idx)
             sep_enabled_indices.append((cfg_idx, key))
             if cfg_idx < last_enabled_idx:
                 check.problems.append(
@@ -936,21 +983,17 @@ def analyze_state(
 ) -> StateAnalysis:
     """Analyze enabled packages, separators, twins, unused local mods, and all problems."""
     disk_problems: list[str] = []
-    check = (
-        check_separators(config_doc.packages, separators_doc.separators)
-        if separators_doc is not None
-        else SeparatorCheck()
-    )
+    sections = separators_doc.separators if separators_doc is not None else []
+    check = check_separators(config_doc.packages, sections)
 
     enabled_infos: list[EnabledModInfo] = []
     local_by_place = {Path(os.path.abspath(m.folder)): m for m in catalog.local}
     for idx, pkg in enumerate(config_doc.packages):
         fl_path = resolve_filelist_path(game_dir, pkg.key)
         fl_exists = fl_path.is_file()
-        if not fl_exists:
-            disk_problems.append(
-                f"enabled package filelist missing on disk: {pkg.key} (expected {fl_path})"
-            )
+        disk_problem = filelist_problem(game_dir, pkg.key)
+        if disk_problem is not None:
+            disk_problems.append(f"enabled package {disk_problem}")
         inst = catalog.lookup(pkg.key) or local_by_place.get(
             Path(os.path.abspath(fl_path.parent))
         )
@@ -961,6 +1004,7 @@ def analyze_state(
             or pkg.key
         )
         twins = catalog.twins.get(inst.key, []) if inst is not None else []
+        section = check.key_to_section.get(pkg.key)
         enabled_infos.append(
             EnabledModInfo(
                 index=idx,
@@ -970,14 +1014,16 @@ def analyze_state(
                 filelist_path=fl_path,
                 filelist_exists=fl_exists,
                 installed=inst,
-                section_title=check.key_to_section.get(pkg.key),
+                section_index=section,
+                section_title=sections[section].title if section is not None else None,
                 twins=twins,
             )
         )
 
-    enabled_local_folders = local_folders_used(
-        game_dir, [pkg.key for pkg in config_doc.packages]
-    )
+    loaded_keys = [pkg.key for pkg in config_doc.packages]
+    if config_doc.core_key is not None:
+        loaded_keys.append(config_doc.core_key)
+    enabled_local_folders = local_folders_used(game_dir, loaded_keys)
     unknown_content = [
         f"{doc.path.name} holds something this tool does not know and would drop: "
         f"{' '.join(doc.unknown.split())[:80]}"
@@ -1009,7 +1055,8 @@ def resolve_enabled_selector(
 ) -> tuple[EnabledModInfo | None, str | None]:
     """Resolve a selector against enabled packages.
 
-    Returns (match, error_message). Stops on 0 or >1 matches; never guesses.
+    Returns (match, error_message). Tries the full key, then a Workshop id, then a name or
+    folder; the first of these that matches decides, and more than one match is an error.
     """
     sel = selector.strip()
     if not sel:
@@ -1025,28 +1072,16 @@ def resolve_enabled_selector(
 
     # 2. Workshop id match (digits only).
     if sel.isascii() and sel.isdigit():
-        ws_hits = [
+        id_hits = [
             m
             for m in analysis.enabled
-            if m.kind == "workshop"
-            and (
-                key_workshop_id(m.entry.key) == sel
-                or (m.installed is not None and m.installed.workshop_id == sel)
-            )
+            if key_workshop_id(m.entry.key) == sel
+            or (m.installed is not None and m.installed.workshop_id == sel)
         ]
-        if len(ws_hits) == 1:
-            return ws_hits[0], None
-        all_id_hits = [
-            m
-            for m in analysis.enabled
-            if m.installed is not None and m.installed.workshop_id == sel
-        ]
-        if len(all_id_hits) == 1:
-            return all_id_hits[0], None
-        if len(all_id_hits) > 1:
-            desc = "; ".join(
-                f"{m.name} [{m.kind}] ({m.entry.key})" for m in all_id_hits
-            )
+        if len(id_hits) == 1:
+            return id_hits[0], None
+        if len(id_hits) > 1:
+            desc = "; ".join(f"{m.name} [{m.kind}] ({m.entry.key})" for m in id_hits)
             return None, f"{selector!r}: matches several enabled mods: {desc}"
 
     # 3. Loose filelist/comment name or LocalMods/DLC folder name.
@@ -1082,11 +1117,13 @@ def resolve_enabled_selector(
     return None, f"{selector!r}: no enabled mod matches (near matches: {hint})"
 
 
-def both_copies_error(selector: str, copies: Sequence[InstalledMod]) -> str:
+def both_copies_error(
+    selector: str, copies: Sequence[InstalledMod], note: str = ""
+) -> str:
     """Return the message that asks for --local or --workshop and lists the copies."""
     desc = "; ".join(f"{m.name or m.folder_name} [{m.kind}] ({m.key})" for m in copies)
     return (
-        f"{selector!r}: both local and workshop copies exist; "
+        f"{selector!r}: both local and workshop copies exist{note}; "
         f"pass --local or --workshop: {desc}"
     )
 
@@ -1099,7 +1136,9 @@ def resolve_installed_selector(
 ) -> tuple[InstalledMod | None, str | None]:
     """Resolve a selector against installed mods, optionally filtered by 'local' or 'workshop'.
 
-    Returns (match, error_message). Never guesses between local and workshop copies.
+    Returns (match, error_message). Tries the full key, then a Workshop id, then a name or
+    folder; the first of these that matches decides, and more than one match is an error,
+    also when they are the local and the Workshop copy of one mod.
     """
     sel = selector.strip()
     if not sel:
@@ -1114,17 +1153,11 @@ def resolve_installed_selector(
 
     # 2. Workshop id match (digits only).
     if sel.isascii() and sel.isdigit():
-        if kind_filter == "local":
-            id_hits = [m for m in pool if m.workshop_id == sel]
-        else:
-            id_hits = [
-                m
-                for m in pool
-                if m.kind == "workshop"
-                and (m.workshop_id == sel or m.folder_name == sel)
-            ]
-            if not id_hits and kind_filter is None:
-                id_hits = [m for m in pool if m.workshop_id == sel]
+        id_hits = [
+            m
+            for m in pool
+            if m.workshop_id == sel or (m.kind == "workshop" and m.folder_name == sel)
+        ]
         if len(id_hits) == 1:
             return id_hits[0], None
         if len(id_hits) > 1:
@@ -1161,6 +1194,15 @@ def resolve_installed_selector(
     hint = "; ".join(f"{m.name or m.folder_name} [{m.kind}]" for m in near) or "none"
     extra = f" ({kind_filter} only)" if kind_filter else ""
     return None, f"{selector!r}: no installed mod{extra} matches (near matches: {hint})"
+
+
+def section_label(separators: Sequence[Separator], index: int | None) -> str:
+    """Return a section's title, with its place in the list when another one shares it."""
+    if index is None:
+        return "(no section)"
+    title = separators[index].title
+    shared = sum(sep.title == title for sep in separators) > 1
+    return f"{title} (separator {index + 1})" if shared else title
 
 
 def resolve_separator_selector(

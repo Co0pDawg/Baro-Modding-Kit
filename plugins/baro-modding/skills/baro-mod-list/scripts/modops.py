@@ -12,13 +12,15 @@ import stat
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import modfiles
 
 MAX_BACKUPS = 20
 PROFILE_SCHEMA_VERSION = 1
+PREVIOUS_SUFFIX = ".previous"  # a dot, so it can never be the name of a profile
+CORE_PACKAGE = "core package; select it in the game's menu"
 _TIMESTAMP_DIR = re.compile(r"\d{8}-\d{6}(?:-\d{2,3})?")
 
 
@@ -43,6 +45,13 @@ def _neighbours(
     return above, below
 
 
+def _drop_key(separators: Sequence[modfiles.Separator], key: str) -> None:
+    """Remove a key from every section, however it is spelled there."""
+    norm = modfiles.normalize_key(key)
+    for sep in separators:
+        sep.mods = [k for k in sep.mods if modfiles.normalize_key(k) != norm]
+
+
 def _remove_key_from_separators(
     separators: list[modfiles.Separator],
     key: str,
@@ -53,8 +62,7 @@ def _remove_key_from_separators(
     Returns human-readable notes describing any 'after' updates.
     """
     notes: list[str] = []
-    for sep in separators:
-        sep.mods = [k for k in sep.mods if k != key]
+    _drop_key(separators, key)
     for sep in separators:
         if sep.after == key:
             sep.after = prev_above
@@ -207,7 +215,6 @@ class ChangePlan:
     warnings: list[str] = field(default_factory=list)
     new_packages: list[modfiles.PackageEntry] | None = None
     new_separators: list[modfiles.Separator] | None = None
-    write_separators: bool = False
     raw_config_bytes: bytes | None = None
     raw_separators_bytes: bytes | None = None
     no_op: bool = False
@@ -255,7 +262,6 @@ def _set_result(
     plan.new_packages = packages
     if current is not None and separators is not None:
         plan.new_separators = separators
-        plan.write_separators = True
 
 
 def _copy_to_enable(
@@ -286,13 +292,16 @@ def _copy_to_enable(
         copies = [mod, *(t.twin for t in catalog.twins.get(mod.key, []))]
     if len(copies) == 1:
         return mod, None
+    paired_by = {t.twin.key: t.by for t in catalog.twins.get(mod.key, [])}
+    by_name = any(paired_by.get(copy.key) == "name" for copy in copies)
+    note = " (paired by name)" if by_name else ""
     for copy in copies:
         if modfiles.normalize_key(copy.key) in analysis.enabled_keys:
             return None, (
-                f"{selector!r}: the {copy.kind} copy ({copy.key}) is already enabled; "
+                f"{selector!r}: the {copy.kind} copy ({copy.key}) is already enabled{note}; "
                 "use 'swap' to change which copy loads"
             )
-    return None, modfiles.both_copies_error(selector, copies)
+    return None, modfiles.both_copies_error(selector, copies, note)
 
 
 def plan_enable(
@@ -318,6 +327,8 @@ def plan_enable(
         plan.problems.append(
             f"{mod.folder}: no readable filelist.xml{detail}; cannot enable"
         )
+    if mod.is_core:
+        plan.problems.append(f"{mod.name or mod.folder_name} is a {CORE_PACKAGE}")
 
     enabled_keys = analysis.enabled_keys
     if modfiles.normalize_key(mod.key) in enabled_keys:
@@ -373,8 +384,7 @@ def plan_enable(
 
     # Remove any stale/disabled occurrence of this key before inserting it.
     if new_seps is not None:
-        for sep in new_seps:
-            sep.mods = [k for k in sep.mods if k != mod.key]
+        _drop_key(new_seps, mod.key)
 
     pkg_idx, target_sep_idx, sep_mod_pos, place_note = _compute_placement(
         new_packages,
@@ -527,15 +537,12 @@ def plan_move(
         sync_separator_afters(new_packages, new_seps)
 
     new_above, new_below = _neighbours(new_packages, pkg_idx)
-    new_section_label = (
-        new_seps[target_sep_idx].title
-        if new_seps is not None and target_sep_idx is not None
-        else "(no section)"
-    )
+    # Moving a mod adds and removes no section, so an index means the same before and after.
+    new_section_label = modfiles.section_label(new_seps or [], target_sep_idx)
+    old_section_label = modfiles.section_label(new_seps or [], target.section_index)
 
     same_pkgs = [p.key for p in new_packages] == [p.key for p in old_packages]
-    same_sec = new_section_label == (target.section_title or "(no section)")
-    if same_pkgs and same_sec:
+    if same_pkgs and target_sep_idx == target.section_index:
         plan.no_op = True
         plan.warnings.append(
             f"{target.name} is already at pos {pkg_idx + 1} in {new_section_label}"
@@ -545,8 +552,7 @@ def plan_move(
         f"move:      [{target.kind}] {target.name}",
         f"key:       {target.entry.key}",
         (
-            f"from:      pos {target.index + 1}, "
-            f"section {target.section_title or '(no section)'} "
+            f"from:      pos {target.index + 1}, section {old_section_label} "
             f"(above={old_above} | below={old_below})"
         ),
         f"to:        pos {pkg_idx + 1}, section {new_section_label} ({place_note})",
@@ -606,6 +612,8 @@ def plan_swap(
         plan.problems.append(
             f"{want_kind} twin {twin.folder} has no readable filelist.xml"
         )
+    if twin.is_core:
+        plan.problems.append(f"{want_kind} twin {twin.folder} is a {CORE_PACKAGE}")
 
     if modfiles.normalize_key(twin.key) in analysis.enabled_keys:
         plan.problems.append(
@@ -626,12 +634,9 @@ def plan_swap(
     if analysis.separators_doc is not None:
         new_seps = _clone_separators(analysis.separators_doc.separators)
         # Drop any pre-existing inactive duplicate of twin.key before replacing old_key.
-        for sep in new_seps:
-            sep.mods = [k for k in sep.mods if k != twin.key]
+        _drop_key(new_seps, twin.key)
         for sep in new_seps:
             sep.mods = [twin.key if k == old_key else k for k in sep.mods]
-            if sep.after == old_key:
-                sep.after = twin.key
         sync_separator_afters(new_packages, new_seps)
 
     above, below = _neighbours(new_packages, target.index)
@@ -735,25 +740,24 @@ def load_profile(state_dir: Path, name: str) -> Profile:
     )
 
 
+def _profile_names(state_dir: Path) -> list[str]:
+    """Return the names of the saved profiles, without the replaced copies."""
+    names = [p.stem for p in profiles_dir(state_dir).glob("*.json")]
+    return sorted(
+        (n for n in names if not n.casefold().endswith(PREVIOUS_SUFFIX)),
+        key=str.casefold,
+    )
+
+
 def list_profiles(state_dir: Path) -> list[Profile]:
     """Return all saved profiles sorted by name."""
-    root = profiles_dir(state_dir)
-    if not root.is_dir():
-        return []
-    out: list[Profile] = []
-    for path in sorted(root.glob("*.json"), key=lambda p: p.stem.casefold()):
-        out.append(load_profile(state_dir, path.stem))
-    return out
+    return [load_profile(state_dir, name) for name in _profile_names(state_dir)]
 
 
 def profile_used_local_folders(game_dir: Path, state_dir: Path) -> dict[str, list[str]]:
     """Map normalized LocalMods folder name -> sorted list of saved profile names using it."""
     used: dict[str, list[str]] = {}
-    root = profiles_dir(state_dir)
-    if not root.is_dir():
-        return used
-    for path in sorted(root.glob("*.json"), key=lambda p: p.stem.casefold()):
-        prof = load_profile(state_dir, path.stem)
+    for prof in list_profiles(state_dir):
         for folder in modfiles.local_folders_used(
             game_dir, [pkg.key for pkg in prof.packages]
         ):
@@ -777,6 +781,11 @@ class ProfileSavePlan:
     def ok(self) -> bool:
         """Return True when no problem blocks saving."""
         return not self.problems
+
+    @property
+    def previous_path(self) -> Path:
+        """Return where a profile this save replaces is kept."""
+        return self.target_path.with_name(f"{self.name}{PREVIOUS_SUFFIX}.json")
 
 
 def plan_profile_save(
@@ -812,15 +821,28 @@ def plan_profile_save(
         overwrites=target.is_file(),
         packages=packages,
         separators=seps,
-        problems=_existing_problems(analysis),
+        # A mod that cannot load would make the profile one that `apply` refuses.
+        problems=[*_existing_problems(analysis), *analysis.disk_problems],
         warnings=warnings,
     )
 
 
-def apply_profile_save(plan: ProfileSavePlan, now: datetime) -> Path:
-    """Write a saved profile JSON file atomically."""
+def apply_profile_save(
+    plan: ProfileSavePlan,
+    analysis: modfiles.StateAnalysis,
+    data_dir: Path,
+    now: datetime,
+) -> Path:
+    """Write a saved profile JSON file atomically, keeping the one it replaces.
+
+    analysis is the state the plan was built from. Raises ModListError when a list file
+    changed since it was read.
+    """
     if not plan.ok:
         raise modfiles.ModListError("; ".join(plan.problems))
+    sep_path = modfiles.separators_path(data_dir)
+    _stop_if_changed(analysis.config_doc, analysis.config_doc.path)
+    _stop_if_changed(analysis.separators_doc, sep_path)
     payload: dict[str, object] = {
         "schemaVersion": PROFILE_SCHEMA_VERSION,
         "name": plan.name,
@@ -840,7 +862,9 @@ def apply_profile_save(plan: ProfileSavePlan, now: datetime) -> Path:
             else None
         ),
     }
-    plan.target_path.parent.mkdir(parents=True, exist_ok=True)
+    replaced = _read_optional(plan.target_path)
+    if replaced is not None:
+        write_bytes_atomic(plan.previous_path, replaced)
     write_bytes_atomic(
         plan.target_path, (json.dumps(payload, indent=2) + "\n").encode("utf-8")
     )
@@ -868,13 +892,68 @@ def _list_changes(
     return lines
 
 
+def _match_sections(
+    old: Sequence[modfiles.Separator], new: Sequence[modfiles.Separator]
+) -> dict[int, int]:
+    """Pair the sections of two layouts, by id first and then by title."""
+    pairs: dict[int, int] = {}
+    for by in ("id", "title"):
+        for i, before in enumerate(old):
+            value = getattr(before, by)
+            if i in pairs or not value:
+                continue
+            for j, after in enumerate(new):
+                if j not in pairs.values() and getattr(after, by) == value:
+                    pairs[i] = j
+                    break
+    return pairs
+
+
+def _section_changes(
+    old: Sequence[modfiles.Separator],
+    new: Sequence[modfiles.Separator],
+    packages: Sequence[modfiles.PackageEntry],
+) -> list[str]:
+    """Return plan lines for what replacing the old layout does to sections and to packages."""
+    pairs = _match_sections(old, new)
+    lines = [
+        f"  section added:   {sep.title!r}"
+        for j, sep in enumerate(new)
+        if j not in pairs.values()
+    ]
+    lines += [
+        f"  section removed: {sep.title!r}"
+        for i, sep in enumerate(old)
+        if i not in pairs
+    ]
+    lines += [
+        f"  section renamed: {old[i].title!r} -> {new[j].title!r}"
+        for i, j in pairs.items()
+        if old[i].title != new[j].title
+    ]
+    if [pairs[i] for i in sorted(pairs)] != sorted(pairs.values()):
+        lines.append("  the order of the sections changes")
+    for pkg in packages:
+        i, j = (_section_index_of_key(seps, pkg.key) for seps in (old, new))
+        if i is None or j is None:
+            stays = i is j
+        else:
+            stays = pairs.get(i) == j
+        if not stays:
+            was, now = modfiles.section_label(old, i), modfiles.section_label(new, j)
+            lines.append(f"  {_pkg_label(pkg)}: section {was!r} -> {now!r}")
+    if not lines and list(old) != list(new):
+        lines.append("  only disabled mods, fallback positions or ids change")
+    return lines
+
+
 def plan_profile_apply(
     analysis: modfiles.StateAnalysis,
     game_dir: Path,
     state_dir: Path,
     name: str,
 ) -> ChangePlan:
-    """Build a plan to apply a saved profile, stopping if any package's filelist is missing."""
+    """Build a plan to apply a saved profile, stopping if a package's filelist is unusable."""
     plan = ChangePlan(action=f"profile apply {name}")
     try:
         profile = load_profile(state_dir, name)
@@ -884,11 +963,9 @@ def plan_profile_apply(
 
     plan.problems += analysis.unknown_content  # both files are rewritten
     for pkg in profile.packages:
-        fl = modfiles.resolve_filelist_path(game_dir, pkg.key)
-        if not fl.is_file():
-            plan.problems.append(
-                f"profile package filelist missing on disk: {pkg.key} (expected {fl})"
-            )
+        problem = modfiles.filelist_problem(game_dir, pkg.key)
+        if problem is not None:
+            plan.problems.append(f"profile package {problem}")
 
     if profile.separators is None and analysis.separators_doc is not None:
         plan.warnings.append(
@@ -900,7 +977,13 @@ def plan_profile_apply(
         *_list_changes(analysis.config_doc.packages, profile.packages),
     ]
     if profile.separators is not None and analysis.separators_doc is not None:
-        plan.summary.append(f"separators: {len(profile.separators)} sections")
+        current = analysis.separators_doc.separators
+        enabled = {pkg.key for pkg in analysis.config_doc.packages}
+        kept = [pkg for pkg in profile.packages if pkg.key in enabled]
+        plan.summary += [
+            f"separators: {len(profile.separators)} sections",
+            *_section_changes(current, profile.separators, kept),
+        ]
     _set_result(
         plan,
         analysis,
@@ -932,6 +1015,9 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        if os.name != "nt" and path.exists():
+            # mkstemp makes a file only the user can read.
+            tmp_path.chmod(stat.S_IMODE(path.stat().st_mode))
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -939,7 +1025,9 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
 
 
 def _unique_timestamp_dir(parent: Path, now: datetime) -> Path:
-    base = now.strftime("%Y%m%d-%H%M%S")
+    """Return an unused folder path named after the time in UTC, so names sort by age."""
+    utc = now.astimezone(timezone.utc)  # noqa: UP017 - datetime.UTC needs Python 3.11
+    base = utc.strftime("%Y%m%d-%H%M%S")
     candidate = parent / base
     if not candidate.exists():
         return candidate
@@ -976,13 +1064,13 @@ def create_backup(
         "timestamp": dest.name,
         "createdAt": now.isoformat(timespec="seconds"),
         "reason": reason,
-        "configPath": str(config_path),
-        "separatorsPath": str(sep_path),
+        "configPath": os.path.abspath(config_path),
+        "separatorsPath": os.path.abspath(sep_path),
         "hasSeparators": has_sep,
     }
     (dest / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
-    prune_backups(state_dir, keep=keep)
+    prune_backups(state_dir, config_path, dest, keep=keep)
     return dest
 
 
@@ -998,13 +1086,17 @@ def _backup_folders(state_dir: Path) -> list[Path]:
     )
 
 
-def prune_backups(state_dir: Path, *, keep: int = MAX_BACKUPS) -> list[Path]:
-    """Delete backup folders older than the newest `keep` entries."""
-    removed: list[Path] = []
-    for old in _backup_folders(state_dir)[keep:]:
+def prune_backups(
+    state_dir: Path, config_path: Path, just_made: Path, *, keep: int = MAX_BACKUPS
+) -> None:
+    """Delete this install's oldest backups so that `keep` are left, just_made among them."""
+    older = [
+        info.path
+        for info in list_backups(state_dir)
+        if info.is_of(config_path) and info.path != just_made
+    ]
+    for old in older[keep - 1 :]:
         shutil.rmtree(old)
-        removed.append(old)
-    return removed
 
 
 @dataclass(frozen=True)
@@ -1015,8 +1107,27 @@ class BackupInfo:
     path: Path
     created_at: str
     reason: str
+    config_path: str  # empty when the backup does not say
     has_config: bool
     has_separators: bool
+
+    def is_of(self, config_path: Path) -> bool:
+        """Return True when the backup was made of this config_player.xml."""
+        return bool(self.config_path) and _same_place(self.config_path, config_path)
+
+    @property
+    def files(self) -> list[str]:
+        """Return the names of the list files the backup holds."""
+        held = (
+            ("config_player.xml", self.has_config),
+            ("Separators.xml", self.has_separators),
+        )
+        return [name for name, there in held if there]
+
+
+def _same_place(first: str | Path, second: str | Path) -> bool:
+    a, b = (os.path.normcase(os.path.realpath(p)) for p in (first, second))
+    return a == b
 
 
 def list_backups(state_dir: Path) -> list[BackupInfo]:
@@ -1025,6 +1136,7 @@ def list_backups(state_dir: Path) -> list[BackupInfo]:
     for folder in _backup_folders(state_dir):
         created_at = ""
         reason = ""
+        config_path = ""
         meta_path = folder / "meta.json"
         if meta_path.is_file():
             try:
@@ -1034,12 +1146,14 @@ def list_backups(state_dir: Path) -> list[BackupInfo]:
             if isinstance(meta, dict):
                 created_at = str(meta.get("createdAt") or "")
                 reason = str(meta.get("reason") or "")
+                config_path = str(meta.get("configPath") or "")
         items.append(
             BackupInfo(
                 timestamp=folder.name,
                 path=folder,
                 created_at=created_at,
                 reason=reason,
+                config_path=config_path,
                 has_config=(folder / "config_player.xml").is_file(),
                 has_separators=(folder / "Separators.xml").is_file(),
             )
@@ -1055,23 +1169,41 @@ def plan_restore(
 ) -> ChangePlan:
     """Build a plan to restore config_player.xml and Separators.xml from a backup.
 
-    The current files may be missing or unreadable: repairing them is what it is for.
+    Without a timestamp it takes this install's newest backup that has a config. The current
+    files may be missing or unreadable: repairing them is what it is for.
     """
     plan = ChangePlan(action=f"restore {timestamp or 'latest'}")
-    available = list_backups(state_dir)
-    if not available:
-        plan.problems.append(f"no backups found in {backups_dir(state_dir)}")
+    config_path = game_dir / "config_player.xml"
+    root = backups_dir(state_dir)
+    every = list_backups(state_dir)
+    if not every:
+        plan.problems.append(f"no backups found in {root}")
         return plan
+    available = [b for b in every if b.is_of(config_path)]
 
     chosen: BackupInfo | None
     if timestamp is None:
-        chosen = available[0]
-    else:
-        chosen = next((b for b in available if b.timestamp == timestamp), None)
+        chosen = next((b for b in available if b.has_config), None)
         if chosen is None:
-            names = ", ".join(b.timestamp for b in available[:5])
+            plan.problems.append(f"no backup of {config_path} in {root}")
+            return plan
+        plan.warnings += [
+            f"skipped {b.timestamp}: it holds no config_player.xml"
+            for b in available[: available.index(chosen)]
+        ]
+    else:
+        chosen = next((b for b in every if b.timestamp == timestamp), None)
+        if chosen is None:
+            names = ", ".join(b.timestamp for b in available[:5]) or "none"
             plan.problems.append(
-                f"no backup {timestamp!r} in {backups_dir(state_dir)} (available: {names})"
+                f"no backup {timestamp!r} in {root} (available: {names})"
+            )
+            return plan
+        if not chosen.config_path:
+            plan.warnings.append("this backup does not say which install it came from")
+        elif not chosen.is_of(config_path):
+            plan.problems.append(
+                f"backup {timestamp} belongs to another install ({chosen.config_path})"
             )
             return plan
 
@@ -1126,7 +1258,6 @@ def plan_restore(
         )
     plan.raw_config_bytes = cfg_bytes
     plan.raw_separators_bytes = sep_bytes
-    plan.write_separators = sep_bytes is not None
     return plan
 
 
@@ -1137,10 +1268,26 @@ class ApplyResult:
     backup_dir: Path
     wrote_separators: bool
     post_analysis: modfiles.StateAnalysis
+    notes: list[str] = field(default_factory=list)
 
 
 def _read_optional(path: Path) -> bytes | None:
     return path.read_bytes() if path.exists() else None
+
+
+def _stop_if_changed(
+    doc: modfiles.ConfigPlayerDoc | modfiles.SeparatorsDoc | None, path: Path
+) -> None:
+    """Raise ModListError when path no longer holds the bytes doc was parsed from.
+
+    doc is None when the file did not exist. The game can rewrite its files as it exits, so
+    this belongs after the check that it is not running.
+    """
+    if _read_optional(path) != (doc.raw_bytes if doc is not None else None):
+        raise modfiles.ModListError(
+            f"{path} changed on disk after it was read; nothing was changed, "
+            "run the command again"
+        )
 
 
 def _planned_bytes(
@@ -1174,6 +1321,27 @@ def _put_back(path: Path, original: bytes | None) -> None:
         write_bytes_atomic(path, original)
 
 
+def _analyze_after_write(
+    game_dir: Path, data_dir: Path, *, wrote_separators: bool
+) -> tuple[modfiles.StateAnalysis, list[str]]:
+    """Read everything again; return the state and notes on what was not written here."""
+    notes: list[str] = []
+    try:
+        separators_doc = modfiles.load_separators(data_dir)
+    except modfiles.ModListError as err:
+        if wrote_separators:
+            raise
+        separators_doc = None  # it was like this before
+        notes.append(f"Separators.xml was not part of this change: {err}")
+    state = modfiles.analyze_state(
+        game_dir,
+        modfiles.load_config_player(game_dir),
+        separators_doc,
+        modfiles.build_catalog(game_dir, data_dir),
+    )
+    return state, notes
+
+
 def apply_change_plan(
     plan: ChangePlan,
     analysis: modfiles.StateAnalysis | None,
@@ -1188,7 +1356,7 @@ def apply_change_plan(
 
     analysis is the state the plan was built from, None for a restore. Raises ModListError
     when a file changed since it was read, when a write fails (both files are put back, on
-    Ctrl-C too) or when a write did not land.
+    Ctrl-C too), when a write did not land, or when the files landed but could not be checked.
     """
     if not plan.ok:
         raise modfiles.ModListError("; ".join(plan.problems))
@@ -1200,16 +1368,8 @@ def apply_change_plan(
     old_config = _read_optional(config_path)
     old_separators = _read_optional(sep_path)
     if analysis is not None:
-        doc = analysis.separators_doc
-        for path, read, now_on_disk in (
-            (config_path, analysis.config_doc.raw_bytes, old_config),
-            (sep_path, doc.raw_bytes if doc is not None else None, old_separators),
-        ):
-            if read != now_on_disk:
-                raise modfiles.ModListError(
-                    f"{path} changed on disk after it was read; nothing was written, "
-                    "run the command again"
-                )
+        _stop_if_changed(analysis.config_doc, config_path)
+        _stop_if_changed(analysis.separators_doc, sep_path)
     backup_dir = create_backup(
         state_dir, config_path, sep_path, reason=plan.action, now=now
     )
@@ -1233,21 +1393,30 @@ def apply_change_plan(
             f"the write failed ({err}); rolled back cleanly (backup at {backup_dir})"
         ) from err
 
-    for path, want in ((config_path, new_config), (sep_path, new_separators)):
-        if want is not None and _read_optional(path) != want:
-            raise modfiles.ModListError(
-                f"{path} does not hold what was written; the backup is at {backup_dir}"
+    try:
+        lost = [
+            path
+            for path, want in ((config_path, new_config), (sep_path, new_separators))
+            if want is not None and _read_optional(path) != want
+        ]
+        if not lost:
+            post, notes = _analyze_after_write(
+                game_dir, data_dir, wrote_separators=new_separators is not None
             )
-    post = modfiles.analyze_state(
-        game_dir,
-        modfiles.load_config_player(game_dir),
-        modfiles.load_separators(data_dir),
-        modfiles.build_catalog(game_dir, data_dir),
-    )
+    except (modfiles.ModListError, OSError) as err:
+        raise modfiles.ModListError(
+            f"the files were written, but the check after that failed ({err}); the backup "
+            f"is at {backup_dir}. Run 'status' before you try again"
+        ) from err
+    if lost:
+        raise modfiles.ModListError(
+            f"{lost[0]} does not hold what was written; the backup is at {backup_dir}"
+        )
     return ApplyResult(
         backup_dir=backup_dir,
         wrote_separators=new_separators is not None,
         post_analysis=post,
+        notes=notes,
     )
 
 
@@ -1265,12 +1434,14 @@ class CleanCandidate:
     used_in_profiles: list[str]
 
 
-def _scan_no_follow(folder: Path) -> tuple[dict[str, int], list[Path], float]:
-    """Return (file sizes by relative path, links, newest change) without entering a link.
+def _scan_no_follow(
+    folder: Path,
+) -> tuple[dict[str, tuple[int, int]], list[Path], float]:
+    """Return ((size, mtime_ns) by relative path, links, newest change), entering no link.
 
     os.walk alone goes into Windows junctions, whatever followlinks says.
     """
-    sizes: dict[str, int] = {}
+    files_found: dict[str, tuple[int, int]] = {}
     links: list[Path] = []
     newest = os.lstat(folder).st_mtime
     for root, dirs, files in os.walk(folder):
@@ -1283,9 +1454,10 @@ def _scan_no_follow(folder: Path) -> tuple[dict[str, int], list[Path], float]:
         dirs[:] = [name for name in dirs if here / name not in links]
         for name in files:
             info = os.lstat(here / name)
-            sizes[(here / name).relative_to(folder).as_posix()] = info.st_size
+            rel = (here / name).relative_to(folder).as_posix()
+            files_found[rel] = (info.st_size, info.st_mtime_ns)
             newest = max(newest, info.st_mtime)
-    return sizes, links, newest
+    return files_found, links, newest
 
 
 def _folder_stats_no_follow(folder: Path, *, is_link: bool) -> tuple[int, str]:
@@ -1293,8 +1465,8 @@ def _folder_stats_no_follow(folder: Path, *, is_link: bool) -> tuple[int, str]:
     if is_link:
         size, newest = 0, os.lstat(folder).st_mtime
     else:
-        sizes, _links, newest = _scan_no_follow(folder)
-        size = sum(sizes.values())
+        found, _links, newest = _scan_no_follow(folder)
+        size = sum(file_size for file_size, _mtime in found.values())
     changed = datetime.fromtimestamp(newest).astimezone()
     return size, changed.isoformat(timespec="seconds")
 
@@ -1365,9 +1537,9 @@ class CleanPlan:
         return not self.problems
 
 
-UNREADABLE_LIST_BLOCKS_CLEAN = (
-    "config_player.xml holds a mod list entry this tool cannot read, so it cannot tell "
-    "which LocalMods folders are enabled; see status"
+UNKNOWN_LIST_BLOCKS_CLEAN = (
+    "the mod list in config_player.xml holds something this tool does not know, so it "
+    "cannot tell which LocalMods folders are enabled; see status"
 )
 
 
@@ -1387,7 +1559,7 @@ def plan_clean_remove(
         return plan
     if analysis.config_doc.unknown is not None:
         # An entry the parser skipped may be an enabled mod, so "not enabled" is unknown.
-        plan.problems.append(UNREADABLE_LIST_BLOCKS_CLEAN)
+        plan.problems.append(UNKNOWN_LIST_BLOCKS_CLEAN)
         return plan
 
     used_profiles = profile_used_local_folders(game_dir, state_dir)
@@ -1478,7 +1650,7 @@ def _move_folder(source: Path, dest: Path) -> None:
     """Move a mod folder, copying first when dest is on another drive.
 
     Raises ModListError when a copy would have to go through a link inside the folder, did
-    not come out whole, or the original could not be cleared after it.
+    not come out whole, or the original changed meanwhile or could not be cleared after it.
     """
     try:
         os.rename(source, dest)
@@ -1487,7 +1659,7 @@ def _move_folder(source: Path, dest: Path) -> None:
             raise
     else:
         return
-    sizes, links, _newest = _scan_no_follow(source)
+    found, links, _newest = _scan_no_follow(source)
     if links:
         raise modfiles.ModListError(
             f"{source} holds a link ({links[0]}) and {dest.parent} is on another drive; "
@@ -1495,12 +1667,19 @@ def _move_folder(source: Path, dest: Path) -> None:
         )
     shutil.copytree(source, dest)
     copied = _scan_no_follow(dest)[0]
-    if copied != sizes or _digests(dest, copied) != _digests(source, sizes):
+    if copied.keys() != found.keys() or _digests(dest, copied) != _digests(
+        source, found
+    ):
         raise modfiles.ModListError(
             f"the copy at {dest} differs from {source}; the original was left in place"
         )
+    # Last before the clearing: what was saved here since the copy began is in no copy.
+    if _scan_no_follow(source)[:2] != (found, links):
+        raise modfiles.ModListError(
+            f"{source} changed while it was copied to {dest}; the original was left in place"
+        )
     try:
-        for name in sizes:  # Windows will not delete read-only files like git objects
+        for name in found:  # Windows will not delete read-only files like git objects
             (source / name).chmod(stat.S_IWRITE | stat.S_IREAD)
         shutil.rmtree(source)
     except OSError as err:
@@ -1533,11 +1712,16 @@ def _remove_one(action: CleanAction, dest: Path, now: datetime) -> str:
 
 
 def apply_clean_remove(
-    plan: CleanPlan, state_dir: Path, *, now: datetime
+    plan: CleanPlan, analysis: modfiles.StateAnalysis, state_dir: Path, *, now: datetime
 ) -> tuple[Path, list[str]]:
-    """Execute a validated CleanPlan: move folders or unlink links into <state_dir>/removed/<ts>/."""
+    """Execute a validated CleanPlan: move folders or unlink links into <state_dir>/removed/<ts>/.
+
+    analysis is the state the plan was built from. Raises ModListError when
+    config_player.xml changed since it was read or a folder could not be removed.
+    """
     if not plan.ok:
         raise modfiles.ModListError("; ".join(plan.problems))
+    _stop_if_changed(analysis.config_doc, analysis.config_doc.path)
     removed_root = state_dir / "removed"
     removed_root.mkdir(parents=True, exist_ok=True)
     batch_dir = _unique_timestamp_dir(removed_root, now)

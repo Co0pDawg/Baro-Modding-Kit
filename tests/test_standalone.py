@@ -67,6 +67,7 @@ def test_mod_list_runs_alone(tmp_path: Path) -> None:
     data = elsewhere / "data"
     state = elsewhere / "state"
     (game / "LocalMods" / "Alpha").mkdir(parents=True)
+    data.mkdir()
     (game / "LocalMods" / "Alpha" / "filelist.xml").write_text(
         '<contentpackage name="Alpha" modversion="1.0.0" />', encoding="utf-8"
     )
