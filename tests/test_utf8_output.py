@@ -92,6 +92,19 @@ def test_mod_list_prints_non_ascii(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
     assert f"add:       [local] {NAME}" in result.stdout.decode("utf-8")
 
+    installed = data / "WorkshopMods" / "Installed" / "123"
+    installed.mkdir(parents=True)
+    (installed / "filelist.xml").write_text(f'<contentpackage name="{NAME}" />', encoding="utf-8")
+    steam = folder / "創意工坊"
+    steam.mkdir()
+    (steam / "appworkshop_602960.acf").write_text('"AppWorkshop" { "appid" "602960" }', encoding="utf-8")
+    result = _run(tool, "update", "123", *folders, "--workshop-dir", steam, cwd=folder)
+    assert result.returncode == 1, result.stderr.decode("utf-8", "replace")
+    assert f"STOP: {NAME} [123]: " in result.stdout.decode("utf-8")
+    result = _run(tool, "update", *folders, "--workshop-dir", steam / "なし", cwd=folder)
+    assert result.returncode == 2
+    assert "なし" in result.stderr.decode("utf-8")
+
     result = _run(tool, "restore", *folders, cwd=folder)
     assert result.returncode == 1
     assert "状態" in result.stdout.decode("utf-8")

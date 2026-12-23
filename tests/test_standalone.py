@@ -92,6 +92,40 @@ def test_mod_list_runs_alone(tmp_path: Path) -> None:
     assert "Alpha" in result.stdout
 
 
+def test_mod_list_update_runs_alone(tmp_path: Path) -> None:
+    """It finds Steam's folder from the game's own place in the library."""
+    skill = _copy("baro-mod-list", tmp_path)
+    assert (skill / "scripts" / "build_install.ps1").is_file()
+    steamapps = tmp_path / "library" / "steamapps"
+    game = steamapps / "common" / "Barotrauma"
+    installed = tmp_path / "data" / "WorkshopMods" / "Installed" / "123"
+    download = steamapps / "workshop" / "content" / "602960" / "123"
+    for folder in (game, installed, download):
+        folder.mkdir(parents=True)
+    (installed / "filelist.xml").write_text(
+        '<contentpackage name="Alpha" modversion="1.0" installtime="100" />', encoding="utf-8"
+    )
+    (download / "filelist.xml").write_text(
+        '<contentpackage name="Alpha" modversion="2.0" gameversion="1.0.0.0" />', encoding="utf-8"
+    )
+    (steamapps / "workshop" / "appworkshop_602960.acf").write_text(
+        '"AppWorkshop" { "appid" "602960" "WorkshopItemsInstalled" { "123" { "manifest" "9" } } '
+        '"WorkshopItemDetails" { "123" { "latest_manifest" "9" "latest_timeupdated" "200" } } }',
+        encoding="utf-8",
+    )
+    (game / "config_player.xml").write_text(
+        "<config><contentpackages><regularpackages /></contentpackages></config>", encoding="utf-8"
+    )
+    result = _run(
+        skill / "scripts" / "modlist.py",
+        *("update", "123", "--game-dir", str(game), "--data-dir", str(tmp_path / "data")),
+        *("--state-dir", str(tmp_path / "state")),
+        cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Alpha [123]: 1.0 -> 2.0, update ready" in result.stdout
+
+
 def test_skill_scripts_import_nothing_from_other_skills() -> None:
     names = {p.stem for p in SKILLS.glob("*/scripts/*.py")}
     for path in SKILLS.glob("*/scripts/*.py"):
