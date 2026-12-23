@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -228,6 +229,7 @@ def _existing_problems(analysis: modfiles.StateAnalysis) -> list[str]:
             f"existing Separators.xml problem (repair first): {prob}"
             for prob in analysis.separator_problems
         ),
+        *analysis.unknown_content,
     ]
 
 
@@ -744,7 +746,7 @@ def list_profiles(state_dir: Path) -> list[Profile]:
     return out
 
 
-def profile_used_local_folders(state_dir: Path) -> dict[str, list[str]]:
+def profile_used_local_folders(game_dir: Path, state_dir: Path) -> dict[str, list[str]]:
     """Map normalized LocalMods folder name -> sorted list of saved profile names using it."""
     used: dict[str, list[str]] = {}
     root = profiles_dir(state_dir)
@@ -752,14 +754,10 @@ def profile_used_local_folders(state_dir: Path) -> dict[str, list[str]]:
         return used
     for path in sorted(root.glob("*.json"), key=lambda p: p.stem.casefold()):
         prof = load_profile(state_dir, path.stem)
-        for pkg in prof.packages:
-            folder = modfiles.key_local_folder(pkg.key)
-            if folder is None:
-                continue
-            norm = folder.casefold() if os.name == "nt" else folder
-            names = used.setdefault(norm, [])
-            if prof.name not in names:
-                names.append(prof.name)
+        for folder in modfiles.local_folders_used(
+            game_dir, [pkg.key for pkg in prof.packages]
+        ):
+            used.setdefault(folder, []).append(prof.name)
     return used
 
 
@@ -884,6 +882,7 @@ def plan_profile_apply(
         plan.problems.append(str(err))
         return plan
 
+    plan.problems += analysis.unknown_content  # both files are rewritten
     for pkg in profile.packages:
         fl = modfiles.resolve_filelist_path(game_dir, pkg.key)
         if not fl.is_file():
@@ -1101,11 +1100,19 @@ def plan_restore(
             return plan
 
     try:
-        current = modfiles.load_config_player(game_dir).packages
+        current = modfiles.load_config_player(game_dir)
     except modfiles.ModListError as err:
         changes = [f"packages:  {len(restored_cfg.packages)} (current list: {err})"]
+        plan.warnings.append(
+            "the whole config_player.xml goes back to this backup, game settings included"
+        )
     else:
-        changes = _list_changes(current, restored_cfg.packages)
+        changes = _list_changes(current.packages, restored_cfg.packages)
+        if current.outside_text != restored_cfg.outside_text:
+            plan.warnings.append(
+                "game settings changed since this backup; the whole config_player.xml "
+                "goes back, so those changes are reverted too"
+            )
     reason = f" (made before: {chosen.reason})" if chosen.reason else ""
     files = "config_player.xml, Separators.xml" if sep_bytes else "config_player.xml"
     plan.summary = [
@@ -1157,11 +1164,14 @@ def _planned_bytes(
     return config, separators
 
 
-def _roll_back_config(config_path: Path, original: bytes | None) -> None:
+def _put_back(path: Path, original: bytes | None) -> None:
+    """Give a file its earlier content again, if a write changed it."""
+    if _read_optional(path) == original:
+        return
     if original is None:
-        config_path.unlink(missing_ok=True)
+        path.unlink()
     else:
-        write_bytes_atomic(config_path, original)
+        write_bytes_atomic(path, original)
 
 
 def apply_change_plan(
@@ -1177,8 +1187,8 @@ def apply_change_plan(
     """Back up both files, write them, and check that both hold what was planned.
 
     analysis is the state the plan was built from, None for a restore. Raises ModListError
-    when a file changed since it was read, when a write fails (config_player.xml is put
-    back if the second write is the one that failed) or when a write did not land.
+    when a file changed since it was read, when a write fails (both files are put back, on
+    Ctrl-C too) or when a write did not land.
     """
     if not plan.ok:
         raise modfiles.ModListError("; ".join(plan.problems))
@@ -1204,22 +1214,24 @@ def apply_change_plan(
         state_dir, config_path, sep_path, reason=plan.action, now=now
     )
 
-    write_fn(config_path, new_config)
-    if new_separators is not None:
-        try:
+    try:
+        write_fn(config_path, new_config)
+        if new_separators is not None:
             write_fn(sep_path, new_separators)
-        except Exception as err:
-            try:
-                _roll_back_config(config_path, old_config)
-            except OSError as rb_err:
-                raise modfiles.ModListError(
-                    f"writing {sep_path} failed ({err}) AND rollback of {config_path} "
-                    f"failed ({rb_err}); backup is at {backup_dir}"
-                ) from err
+    except BaseException as err:  # Ctrl-C between the writes must not leave one of them
+        try:
+            _put_back(config_path, old_config)
+            _put_back(sep_path, old_separators)
+        except OSError as rb_err:
             raise modfiles.ModListError(
-                f"writing {sep_path} failed ({err}); rolled back {config_path} cleanly "
-                f"(backup at {backup_dir})"
+                f"the write failed ({err!r}) AND rollback failed ({rb_err}); "
+                f"backup is at {backup_dir}"
             ) from err
+        if not isinstance(err, Exception):
+            raise
+        raise modfiles.ModListError(
+            f"the write failed ({err}); rolled back cleanly (backup at {backup_dir})"
+        ) from err
 
     for path, want in ((config_path, new_config), (sep_path, new_separators)):
         if want is not None and _read_optional(path) != want:
@@ -1288,17 +1300,16 @@ def _folder_stats_no_follow(folder: Path, *, is_link: bool) -> tuple[int, str]:
 
 
 def list_clean_candidates(
-    analysis: modfiles.StateAnalysis, state_dir: Path
+    analysis: modfiles.StateAnalysis, game_dir: Path, state_dir: Path
 ) -> tuple[list[CleanCandidate], list[CleanCandidate]]:
     """Return (unused_and_not_in_profiles, unused_but_in_profiles) for LocalMods."""
-    used_profiles = profile_used_local_folders(state_dir)
+    used_profiles = profile_used_local_folders(game_dir, state_dir)
     enabled_keys = analysis.enabled_keys
 
     eligible: list[CleanCandidate] = []
     in_profiles: list[CleanCandidate] = []
     for mod in analysis.unused_local:
-        norm_name = mod.folder_name.casefold() if os.name == "nt" else mod.folder_name
-        prof_names = used_profiles.get(norm_name, [])
+        prof_names = used_profiles.get(modfiles.fold_name(mod.folder_name), [])
         size_bytes, mtime = _folder_stats_no_follow(mod.folder, is_link=mod.is_link)
         twins = analysis.catalog.twins.get(mod.key, [])
         twin_status: str | None = None
@@ -1369,18 +1380,11 @@ def plan_clean_remove(
         plan.problems.append(f"LocalMods folder does not exist at {local_root}")
         return plan
 
-    enabled_folders = {
-        (f.casefold() if os.name == "nt" else f)
-        for m in analysis.enabled
-        if (f := modfiles.key_local_folder(m.entry.key)) is not None
-    }
-    used_profiles = profile_used_local_folders(state_dir)
+    used_profiles = profile_used_local_folders(game_dir, state_dir)
     seen: set[str] = set()
     # Compared with the real names: Windows drops a trailing dot or space and knows short
     # names, so "Mod." would open the folder Mod and slip past the checks below.
-    real_names = {
-        (n.casefold() if os.name == "nt" else n): n for n in os.listdir(local_root)
-    }
+    real_names = {modfiles.fold_name(n): n for n in os.listdir(local_root)}
 
     for raw_name in folders:
         p = Path(raw_name)
@@ -1401,7 +1405,7 @@ def plan_clean_remove(
                 f"{raw_name!r}: dot-folders are ignored and cannot be removed"
             )
             continue
-        norm = raw_name.casefold() if os.name == "nt" else raw_name
+        norm = modfiles.fold_name(raw_name)
         if norm in seen:
             plan.problems.append(f"{raw_name!r}: listed more than once")
             continue
@@ -1422,7 +1426,7 @@ def plan_clean_remove(
             plan.problems.append(f"{raw_name!r}: points to a file, not a folder")
             continue
 
-        if norm in enabled_folders:
+        if norm in analysis.enabled_local_folders:
             plan.problems.append(
                 f"{raw_name!r}: currently enabled in config_player.xml; disable it first"
             )
@@ -1455,6 +1459,11 @@ def plan_clean_remove(
     return plan
 
 
+def _digests(folder: Path, names: Iterable[str]) -> dict[str, str]:
+    """Return the SHA-256 of each named file under folder."""
+    return {n: hashlib.sha256((folder / n).read_bytes()).hexdigest() for n in names}
+
+
 def _move_folder(source: Path, dest: Path) -> None:
     """Move a mod folder, copying first when dest is on another drive.
 
@@ -1475,7 +1484,8 @@ def _move_folder(source: Path, dest: Path) -> None:
             "move this folder by hand"
         )
     shutil.copytree(source, dest)
-    if _scan_no_follow(dest)[0] != sizes:
+    copied = _scan_no_follow(dest)[0]
+    if copied != sizes or _digests(dest, copied) != _digests(source, sizes):
         raise modfiles.ModListError(
             f"the copy at {dest} differs from {source}; the original was left in place"
         )

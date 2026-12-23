@@ -405,7 +405,9 @@ def _run_clean(
     now_fn: Callable[[], datetime],
 ) -> int:
     if not args.remove:
-        eligible, in_profiles = modops.list_clean_candidates(analysis, state_dir)
+        eligible, in_profiles = modops.list_clean_candidates(
+            analysis, game_dir, state_dir
+        )
         if not eligible:
             print(
                 "Unused LocalMods folders (not enabled and not in any saved profile): none"

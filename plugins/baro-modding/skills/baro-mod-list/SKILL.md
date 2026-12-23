@@ -59,27 +59,30 @@ When both a `LocalMods` copy and a Workshop copy are installed, `enable` stops a
 
 ## What a write does
 
+This is what `enable`, `disable`, `move`, `swap` and `profile apply` do. `restore`, `profile save` and `clean --remove` differ as described below the list.
+
 1. Prints the full plan: what changes, its section, and its neighbours above and below. Without `--yes`, stops there.
 2. With `--yes`, checks whether Barotrauma is running (and fails closed if the process check itself fails).
-3. Refuses when `status` already shows a separator or duplicate-key problem, so you repair that first (`profile save` too). `profile apply` and `restore` are exempt because they replace both files. It also refuses a change that would leave such a problem behind, and a file that changed on disk after the command read it.
+3. Refuses when `status` already shows a separator or duplicate-key problem, so you repair that first. `profile apply` is exempt because it replaces both lists. It also refuses a change that would leave such a problem behind, a file that changed on disk after the command read it, and a file that holds something a rewrite would drop (an unknown attribute or element, or a comment that is not a mod's name); `status` names it.
 4. Copies `config_player.xml` and `Separators.xml` (if present) into `<stateDir>/backups/<timestamp>/`, keeping the newest 20 backups.
 5. Rewrites only the `<regularpackages>...</regularpackages>` block of `config_player.xml` as text. Everything outside that block stays byte-identical (encoding, BOM, line endings, attribute layout).
-6. Writes each file through a sibling temporary file and `os.replace`. If writing `Separators.xml` fails, it restores `config_player.xml` before exiting.
+6. Writes each file through a sibling temporary file and `os.replace`. If a write fails or is stopped with Ctrl-C, both files are put back.
 7. Re-reads both files from disk and checks that they hold exactly what was written.
 
-`restore` works even when the current files are damaged. It makes a backup first like any other write, so `restore` without a timestamp undoes the last write, and running it again redoes it. For an older state, take the timestamp from `backups list`.
+**`restore` puts back the whole `config_player.xml`, not only the mod list.** Game settings changed since the backup (volume, graphics, keys) are reverted too; the plan has a note when that applies, so show it to the user. It works even when the current files are damaged or have list problems. It makes a backup of both files first, so `restore` without a timestamp undoes the last write, and running it again redoes it. For an older state, take the timestamp from `backups list`.
+
+`profile save` writes only `<stateDir>/profiles/<NAME>.json` and `clean --remove` only moves folders or links in `LocalMods`. Neither changes the two list files, so neither makes a backup. Both run dry without `--yes` and refuse while Barotrauma is running. `profile save` also refuses a list with problems; `clean --remove` does not.
 
 If `Separators.xml` does not exist (Enhanced Mod List is not installed or has never run), commands change only `config_player.xml` and say so.
 
 ### What it never does
 
 - Never edits game files while Barotrauma is running, and has no command-line flag to bypass that check.
-- Never permanently deletes a mod folder. `clean --remove --yes` moves normal folders to `<stateDir>/removed/<timestamp>/<folder>`, and only unlinks a junction or symlink while recording its target in `link-target.txt` there. When `stateDir` is on another drive, the folder is copied and compared before the original is cleared.
-- Never follows a junction or symlink during `clean`, and refuses enabled folders, dot-folders (like `.modstore`), folders referenced by a saved profile (unless `--even-if-in-profile`), and paths outside `LocalMods`.
+- Never permanently deletes a mod folder. `clean --remove --yes` moves normal folders to `<stateDir>/removed/<timestamp>/<folder>`, and only unlinks a junction or symlink while recording its target in `link-target.txt` there. When `stateDir` is on another drive, the folder is copied and every file's content compared before the original is cleared.
+- Never follows a junction or symlink during `clean`, and refuses enabled folders (also one that an enabled link points at), dot-folders (like `.modstore`), folders referenced by a saved profile (unless `--even-if-in-profile`), and paths outside `LocalMods`.
 - Never lets a profile name escape `<stateDir>/profiles/` (only letters, digits, spaces, `-`, and `_` are allowed).
 
 ## Not yet proven
 
 - The first real `--yes` write against a live Barotrauma install has not been run yet; do the first real write with the user watching and verify what Enhanced Mod List does with our `Separators.xml` on the next game start.
 - With mods above the first separator, a write gives that separator an `after` naming the mod above it. How Enhanced Mod List reads that has not been checked.
-- `clean --remove` with `stateDir` on another drive than the game has only been tested with a simulated second drive.

@@ -15,7 +15,7 @@ import re
 import stat
 import sys
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypedDict
@@ -51,6 +51,7 @@ _PATH_ATTR_RE = re.compile(
     r"""\bpath\s*=\s*(?P<q>["'])(?P<value>.*?)(?P=q)""",
     re.DOTALL,
 )
+_XML_MARKUP_RE = re.compile(r"<(?:!--.*?-->|![^-]|\?(?!xml\s))", re.DOTALL)
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9 _-]+$")
 _WINDOWS_RESERVED = frozenset(
     {
@@ -281,6 +282,12 @@ class ConfigPlayerDoc:
     indent: str
     was_self_closing: bool
     packages: list[PackageEntry]
+    unknown: str | None = None  # what a rewrite of the block would drop
+
+    @property
+    def outside_text(self) -> tuple[str, str]:
+        """Return the text before and after <regularpackages>, the game's own settings."""
+        return self.text[: self.block_start], self.text[self.block_end :]
 
 
 def parse_config_player_bytes(
@@ -307,7 +314,6 @@ def parse_config_player_bytes(
     was_self_closing = body is None
     packages: list[PackageEntry] = []
     if body:
-        _refuse_unknown_content(body, path)
         pending_comment: str | None = None
         for tok in _ENTRY_TOKEN_RE.finditer(body):
             comment = tok.group("comment")
@@ -333,19 +339,30 @@ def parse_config_player_bytes(
         indent=rp.group("indent"),
         was_self_closing=was_self_closing,
         packages=packages,
+        unknown=_unknown_in_block(rp.group("block"), body or ""),
     )
 
 
-def _refuse_unknown_content(body: str, path: Path) -> None:
-    """Raise ModListError when a rewrite of the block would drop something in it."""
+def _unknown_in_block(block: str, body: str) -> str | None:
+    """Return the first thing in <regularpackages> that a rewrite would drop, or None."""
+    tag = block[: block.index(">")].removeprefix("<regularpackages").strip(" \t\r\n/")
+    if tag:
+        return tag
     left = _ENTRY_TOKEN_RE.sub("", body).strip()
-    for tok in _ENTRY_TOKEN_RE.finditer(body):
-        left = left or _PATH_ATTR_RE.sub("", tok.group("attrs") or "", count=1).strip()
     if left:
-        raise ModListError(
-            f"{path}: <regularpackages> holds something this tool does not know "
-            f"and would drop: {left[:80]!r}"
-        )
+        return left
+    comment: str | None = None
+    for tok in _ENTRY_TOKEN_RE.finditer(body):
+        if tok.group("comment") is not None:
+            if comment is not None:
+                break  # only the comment right above a package is kept, as its name
+            comment = tok.group("comment")
+            continue
+        comment = None
+        extra = _PATH_ATTR_RE.sub("", tok.group("attrs"), count=1).strip()
+        if extra:
+            return extra
+    return f"<!--{comment}-->" if comment is not None else None
 
 
 def load_config_player(game_dir: Path) -> ConfigPlayerDoc:
@@ -406,6 +423,7 @@ class SeparatorsDoc:
     eol: str
     trailing_newline: bool
     separators: list[Separator]
+    unknown: str | None = None  # what a rewrite of the file would drop
 
 
 def parse_separators_bytes(
@@ -430,20 +448,18 @@ def parse_separators_bytes(
         raise ModListError(
             f"{path}: expected <ModListSeparators> root, got <{root.tag}>"
         )
-    separators: list[Separator] = []
-    for child in root:
-        if child.tag != "Separator":
-            continue
-        sep_id = child.attrib.get("id", "")
-        title = child.attrib.get("title", "")
-        after = child.attrib.get("after")
-        mods: list[str] = []
-        for mod_el in child:
-            if mod_el.tag == "Mod":
-                key = mod_el.attrib.get("key")
-                if key is not None:
-                    mods.append(key)
-        separators.append(Separator(id=sep_id, title=title, after=after, mods=mods))
+    separators = [
+        Separator(
+            id=child.attrib.get("id", ""),
+            title=child.attrib.get("title", ""),
+            after=child.attrib.get("after"),
+            mods=[
+                m.attrib["key"] for m in child if m.tag == "Mod" and "key" in m.attrib
+            ],
+        )
+        for child in root
+        if child.tag == "Separator"
+    ]
     return SeparatorsDoc(
         path=path,
         raw_bytes=raw,
@@ -451,7 +467,34 @@ def parse_separators_bytes(
         eol=eol,
         trailing_newline=trailing_newline,
         separators=separators,
+        unknown=_unknown_in_separators(text, root),
     )
+
+
+def _unknown_in_separators(text: str, root: ET.Element) -> str | None:
+    """Return the first thing in Separators.xml that a rewrite would drop, or None."""
+    markup = _XML_MARKUP_RE.search(text)
+    if markup:  # a comment or the like; "<" cannot occur inside an attribute value
+        return markup.group()
+    known = {
+        "ModListSeparators": ((), "Separator"),
+        "Separator": (("id", "title", "after"), "Mod"),
+        "Mod": (("key",), None),
+    }
+    for parent in root.iter():
+        attributes, child_tag = known[parent.tag]
+        for name in parent.attrib:
+            if name not in attributes:
+                return f"attribute {name!r} on <{parent.tag}>"
+        if parent.tag == "Mod" and "key" not in parent.attrib:
+            return "a <Mod> without a key"
+        for child in parent:
+            if child.tag != child_tag:
+                return f"<{child.tag}> inside <{parent.tag}>"
+        for loose_text in (parent.text, *(child.tail for child in parent)):
+            if loose_text and loose_text.strip():
+                return f"text {loose_text.strip()!r} inside <{parent.tag}>"
+    return None
 
 
 def separators_path(data_dir: Path) -> Path:
@@ -531,6 +574,33 @@ def resolve_filelist_path(game_dir: Path, key: str) -> Path:
     if _WINDOWS_DRIVE.match(key) or Path(key).is_absolute():
         return Path(key)
     return game_dir / Path(key)
+
+
+def fold_name(name: str) -> str:
+    """Return a folder name as the file system compares it."""
+    return name.casefold() if os.name == "nt" else name
+
+
+def local_folders_used(game_dir: Path, keys: Iterable[str]) -> set[str]:
+    """Return the LocalMods folders, as folded names, that these package keys load from.
+
+    Real locations are compared as well as the usual key, so an absolute or oddly spelled
+    path counts, and so does a folder that an enabled link points at.
+    """
+    used: set[Path] = set()
+    names: set[str] = set()
+    for key in keys:
+        folder = key_local_folder(key)
+        if folder is not None:
+            names.add(fold_name(folder))
+        home = resolve_filelist_path(game_dir, key.replace("\\", "/")).parent
+        used |= {Path(os.path.abspath(home)), Path(os.path.realpath(home))}
+    used |= {parent for home in used for parent in home.parents}
+    root = game_dir / "LocalMods"
+    for entry in root.iterdir() if root.is_dir() else ():
+        if used & {Path(os.path.abspath(entry)), Path(os.path.realpath(entry))}:
+            names.add(fold_name(entry.name))
+    return names
 
 
 def read_filelist_attrs(path: Path) -> dict[str, str]:
@@ -735,12 +805,19 @@ class StateAnalysis:
     separator_problems: list[str]
     config_problems: list[str]
     disk_problems: list[str]
+    unknown_content: list[str]
+    enabled_local_folders: set[str]  # folded names
     unused_local: list[InstalledMod]
 
     @property
     def problems(self) -> list[str]:
         """Return all status problems in display order."""
-        return [*self.disk_problems, *self.config_problems, *self.separator_problems]
+        return [
+            *self.disk_problems,
+            *self.config_problems,
+            *self.separator_problems,
+            *self.unknown_content,
+        ]
 
     @property
     def enabled_keys(self) -> set[str]:
@@ -866,7 +943,7 @@ def analyze_state(
     )
 
     enabled_infos: list[EnabledModInfo] = []
-    enabled_local_folders: set[str] = set()
+    local_by_place = {Path(os.path.abspath(m.folder)): m for m in catalog.local}
     for idx, pkg in enumerate(config_doc.packages):
         fl_path = resolve_filelist_path(game_dir, pkg.key)
         fl_exists = fl_path.is_file()
@@ -874,7 +951,9 @@ def analyze_state(
             disk_problems.append(
                 f"enabled package filelist missing on disk: {pkg.key} (expected {fl_path})"
             )
-        inst = catalog.lookup(pkg.key)
+        inst = catalog.lookup(pkg.key) or local_by_place.get(
+            Path(os.path.abspath(fl_path.parent))
+        )
         kind = inst.kind if inst is not None else key_kind(pkg.key)
         name = (
             (inst.name if inst is not None and inst.name else None)
@@ -882,12 +961,6 @@ def analyze_state(
             or pkg.key
         )
         twins = catalog.twins.get(inst.key, []) if inst is not None else []
-        if kind == "local":
-            folder = key_local_folder(pkg.key)
-            if folder is not None:
-                enabled_local_folders.add(
-                    folder.casefold() if os.name == "nt" else folder
-                )
         enabled_infos.append(
             EnabledModInfo(
                 index=idx,
@@ -902,11 +975,14 @@ def analyze_state(
             )
         )
 
-    unused_local = [
-        mod
-        for mod in catalog.local
-        if (mod.folder_name.casefold() if os.name == "nt" else mod.folder_name)
-        not in enabled_local_folders
+    enabled_local_folders = local_folders_used(
+        game_dir, [pkg.key for pkg in config_doc.packages]
+    )
+    unknown_content = [
+        f"{doc.path.name} holds something this tool does not know and would drop: "
+        f"{' '.join(doc.unknown.split())[:80]}"
+        for doc in (config_doc, separators_doc)
+        if doc is not None and doc.unknown is not None
     ]
 
     return StateAnalysis(
@@ -918,7 +994,13 @@ def analyze_state(
         separator_problems=check.problems,
         config_problems=find_duplicate_packages(config_doc.packages),
         disk_problems=disk_problems,
-        unused_local=unused_local,
+        unknown_content=unknown_content,
+        enabled_local_folders=enabled_local_folders,
+        unused_local=[
+            mod
+            for mod in catalog.local
+            if fold_name(mod.folder_name) not in enabled_local_folders
+        ],
     )
 
 

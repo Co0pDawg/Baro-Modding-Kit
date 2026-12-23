@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -661,16 +662,9 @@ def test_clean_list_move_and_refusals(
     assert "Held by saved profiles" in out
     assert "UnusedMod" in out
 
-    # Refusals: enabled folder, profile-used folder, dot-folder, traversal, plain file.
-    for bad in (
-        "PurpleGrowLight",
-        "UnusedMod",
-        ".modstore",
-        "../Barotrauma",
-        "info.txt",
-    ):
-        assert _run(lab, "clean", "--remove", bad, "--yes") == 1, bad
-        capsys.readouterr()
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    assert "used by saved profile(s) uses-unused" in capsys.readouterr().out
+    assert (lab.local / "UnusedMod" / "filelist.xml").is_file()
 
     # Dry run does not move anything.
     assert _run(lab, "clean", "--remove", "UnusedMod", "--even-if-in-profile") == 0
@@ -688,6 +682,59 @@ def test_clean_list_move_and_refusals(
     assert (
         removed_batches[0] / "UnusedMod" / "Items" / "item.xml"
     ).read_bytes() == b"<Items />"
+
+
+@pytest.mark.parametrize(
+    ("folders", "reason"),
+    [
+        (["PurpleGrowLight"], "currently enabled in config_player.xml"),
+        (["Home & Harbor"], "not found in"),
+        ([".modstore"], "dot-folders are ignored"),
+        (["../Barotrauma"], "must be a direct child folder name"),
+        ([".."], "must be a direct child folder name"),
+        (["info.txt"], "not a folder"),
+        (["UnusedMod", "UnusedMod"], "listed more than once"),
+        (["UnusedMod", "PurpleGrowLight"], "currently enabled in config_player.xml"),
+    ],
+)
+def test_clean_refusals_give_the_reason_and_move_nothing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    folders: list[str],
+    reason: str,
+) -> None:
+    """No profile is saved here, so the profile refusal cannot stand in for another."""
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    before = sorted(p.relative_to(lab.game) for p in lab.game.rglob("*"))
+    assert _run(lab, "clean", "--remove", *folders, "--yes") == 1
+    stops = [ln for ln in capsys.readouterr().out.splitlines() if "STOP:" in ln]
+    assert len(stops) == 1
+    assert reason in stops[0]
+    assert sorted(p.relative_to(lab.game) for p in lab.game.rglob("*")) == before
+    assert not (lab.state / "removed").exists()
+
+
+def test_clean_without_a_local_mods_folder_stops(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    shutil.rmtree(lab.local)
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    assert "LocalMods folder does not exist" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need rights on Windows")
+def test_clean_refuses_a_symlink_to_a_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    (lab.local / "note").symlink_to(lab.local / "info.txt")
+    assert _run(lab, "clean", "--remove", "note", "--yes") == 1
+    assert "points to a file, not a folder" in capsys.readouterr().out
+    assert (lab.local / "note").is_symlink()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows directory junction test")
@@ -807,17 +854,90 @@ def test_separators_empty_list_is_self_closed() -> None:
 
 
 @pytest.mark.parametrize(
-    "extra",
-    ['<package path="LocalMods/B/filelist.xml" enabled="false" />', "<other />"],
+    ("name", "old", "new", "shown"),
+    [
+        (
+            "config_player.xml",
+            "</regularpackages>",
+            "<other /></regularpackages>",
+            "<other",
+        ),
+        ("config_player.xml", "Light/filelist.xml", 'Light/filelist.xml" on="0', "on="),
+        ("config_player.xml", "<regularpackages>", '<regularpackages v="2">', 'v="2"'),
+        ("config_player.xml", "<!--Sonar", "<!--my note--><!--Sonar", "my note"),
+        (
+            "config_player.xml",
+            "</regularpackages>",
+            "<!--end--></regularpackages>",
+            "end",
+        ),
+        ("Separators.xml", "<ModListSeparators>", '<ModListSeparators v="2">', "'v'"),
+        (
+            "Separators.xml",
+            ' title="Framework',
+            ' color="red" title="Framework',
+            "color",
+        ),
+        ("Separators.xml", "</Separator>", "<Folder /></Separator>", "<Folder>"),
+        ("Separators.xml", "</ModListSeparators>", "<X /></ModListSeparators>", "<X>"),
+        ("Separators.xml", "<Mod key=", '<Mod pinned="1" key=', "pinned"),
+        ("Separators.xml", "</Separator>", "<!--mine--></Separator>", "mine"),
+        (
+            "Separators.xml",
+            "<ModListSeparators>",
+            "<!--top--><ModListSeparators>",
+            "top",
+        ),
+        ("Separators.xml", "</Separator>", "stray text</Separator>", "stray text"),
+    ],
 )
-def test_unknown_content_in_regularpackages_is_refused_not_dropped(extra: str) -> None:
-    raw = (
-        "<config><contentpackages><regularpackages>\n"
-        '<package path="LocalMods/A/filelist.xml" />\n'
-        f"{extra}\n</regularpackages></contentpackages></config>"
-    ).encode()
-    with pytest.raises(modfiles.ModListError, match="regularpackages"):
-        modfiles.parse_config_player_bytes(raw)
+def test_content_a_rewrite_would_drop_stops_every_edit(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    name: str,
+    old: str,
+    new: str,
+    shown: str,
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    assert _run(lab, "profile", "save", "main", "--yes") == 0
+    path = (lab.game if name == "config_player.xml" else lab.sep_dir) / name
+    text = path.read_bytes().decode("utf-8")
+    assert old in text
+    path.write_bytes(text.replace(old, new, 1).encode("utf-8"))
+    before = _files(lab)
+    capsys.readouterr()
+
+    assert _run(lab, "status") == 1
+    (problem,) = [ln for ln in capsys.readouterr().out.splitlines() if "PROBLEM" in ln]
+    assert name in problem
+    assert shown in problem
+    for command in (
+        ("disable", "PurpleGrowLight"),
+        ("enable", "UnusedMod"),
+        ("move", "SonarHotkeys", "--after", "PurpleGrowLight"),
+        ("swap", "Turret Ammo Orders"),
+        ("profile", "apply", "main"),
+        ("profile", "save", "again"),
+    ):
+        assert _run(lab, *command, "--yes") == 1, command
+        assert shown in capsys.readouterr().out, command
+    assert _files(lab) == before
+
+
+def test_restore_brings_back_unknown_content_untouched(tmp_path: Path) -> None:
+    """A restore copies whole files, so nothing in them can be lost."""
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    assert _run(lab, "disable", "PurpleGrowLight", "--yes") == 0
+    path = lab.sep_dir / "Separators.xml"
+    path.write_bytes(path.read_bytes().replace(b"<Mod key", b'<Mod new="1" key', 1))
+    newer = _files(lab)
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) != newer
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) == newer
 
 
 def test_separator_problem_messages_by_kind() -> None:
@@ -1116,6 +1236,48 @@ def test_restore_of_a_list_with_a_problem_is_a_note_not_a_failure(
     assert _files(lab) == before
 
 
+def test_restore_says_when_it_also_reverts_game_settings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    before = _files(lab)
+    assert _run(lab, "disable", "Purple Grow Light", "--yes") == 0
+    capsys.readouterr()
+    note = "settings changed since this backup"
+    assert _run(lab, "restore") == 0
+    assert note not in capsys.readouterr().out
+
+    config = lab.game / "config_player.xml"
+    config.write_bytes(config.read_bytes().replace(b'"1920"', b'"2560"'))
+    assert _run(lab, "restore") == 0
+    assert note in capsys.readouterr().out
+    assert _run(lab, "restore", "--yes") == 0
+    assert _files(lab) == before
+
+
+@pytest.mark.parametrize("landed", [0, 1, 2])
+def test_ctrl_c_during_the_writes_puts_both_files_back(
+    tmp_path: Path, landed: int
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    before = _files(lab)
+    done: list[Path] = []
+
+    def interrupted(path: Path, data: bytes) -> None:
+        if len(done) < landed:
+            modops.write_bytes_atomic(path, data)
+            done.append(path)
+        if len(done) == landed:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(lab, "disable", "Purple Grow Light", "--yes", writer=interrupted)
+    assert len(done) == landed
+    assert _files(lab) == before
+
+
 def test_write_that_does_not_land_is_reported(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1368,6 +1530,37 @@ def test_clean_across_drives_copies_whole_then_clears_read_only_files(
     assert (batch / "UnusedMod/Items/item.xml").read_bytes() == b"<Items />"
 
 
+@pytest.mark.parametrize("damage", [b"<Itemz />", b"<Items", None])
+def test_clean_across_drives_keeps_the_original_when_the_copy_differs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    damage: bytes | None,
+) -> None:
+    """Same size with other bytes, cut short, or missing: the original has to stay."""
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    real_copytree = shutil.copytree
+
+    def copytree(src: Path, dst: Path, *args: object, **kwargs: object) -> None:
+        real_copytree(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+        copied = Path(dst) / "Items" / "item.xml"
+        if not copied.exists():
+            return  # copytree calls itself for each subfolder
+        if damage is None:
+            copied.unlink()
+        else:
+            copied.write_bytes(damage)
+
+    monkeypatch.setattr(shutil, "copytree", copytree)
+    _across_drives(monkeypatch, lab)
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    assert "the original was left in place" in capsys.readouterr().err
+    original = lab.local / "UnusedMod"
+    assert (original / "Items" / "item.xml").read_bytes() == b"<Items />"
+    assert (original / "filelist.xml").is_file()
+
+
 def _link_folder(link: Path, target: Path) -> None:
     """Make a junction on Windows and a symlink elsewhere."""
     if os.name == "nt":
@@ -1400,6 +1593,62 @@ def test_clean_never_enters_a_link_inside_a_folder(
     assert "linked" in capsys.readouterr().err
     assert (lab.local / "UnusedMod" / "filelist.xml").is_file()
     assert (outside / "keep.bin").is_file()
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "{game}/LocalMods/UnusedMod/filelist.xml",
+        "./LocalMods/UnusedMod/filelist.xml",
+        "LocalMods//UnusedMod/filelist.xml",
+        "LocalMods/PurpleGrowLight/../UnusedMod/filelist.xml",
+        "LocalMods/UnusedMod/Nested/filelist.xml",
+        "LocalMods/LinkToUnused/filelist.xml",
+    ],
+)
+def test_clean_knows_an_enabled_folder_however_its_key_is_spelled(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], spelling: str
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    folder = lab.local / "UnusedMod"
+    (folder / "Nested").mkdir()
+    (folder / "Nested" / "filelist.xml").write_bytes(
+        (folder / "filelist.xml").read_bytes()
+    )
+    _link_folder(lab.local / "LinkToUnused", folder)
+    key = spelling.format(game=lab.game.as_posix())
+    lab.write_config([(key, "Unused Mod")])
+    lab.write_separators([modfiles.Separator(id="1", title="All", mods=[key])])
+
+    assert _run(lab, "status") == 0
+    unused = capsys.readouterr().out.split("LocalMods not enabled")[1]
+    assert "- UnusedMod:" not in unused
+    assert _run(lab, "clean") == 0
+    assert "- UnusedMod:" not in capsys.readouterr().out
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    assert "currently enabled" in capsys.readouterr().out
+    assert (folder / "filelist.xml").is_file()
+
+    # A saved profile holds the folder just as well once the mod is off.
+    assert _run(lab, "profile", "save", "keeps it", "--yes") == 0
+    lab.write_config([])
+    capsys.readouterr()
+    assert _run(lab, "clean", "--remove", "UnusedMod", "--yes") == 1
+    assert "used by saved profile(s) keeps it" in capsys.readouterr().out
+    assert (folder / "filelist.xml").is_file()
+
+
+def test_enable_sees_a_local_mod_already_enabled_by_its_absolute_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    lab = ModLab(tmp_path)
+    _seed_standard(lab)
+    key = f"{lab.local.as_posix()}/UnusedMod/filelist.xml"
+    lab.write_config([(key, "Unused Mod")])
+    lab.write_separators([modfiles.Separator(id="1", title="All", mods=[key])])
+    assert _run(lab, "enable", "UnusedMod", "--yes") == 1
+    assert "already enabled" in capsys.readouterr().out
 
 
 def test_clean_stops_cleanly_when_a_file_cannot_be_read(

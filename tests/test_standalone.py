@@ -60,7 +60,9 @@ def test_mod_list_runs_alone(tmp_path: Path) -> None:
     skill = _copy("baro-mod-list", tmp_path)
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    assert _run(skill / "scripts" / "modlist.py", "--help", cwd=elsewhere).returncode == 0
+    assert (
+        _run(skill / "scripts" / "modlist.py", "--help", cwd=elsewhere).returncode == 0
+    )
     game = elsewhere / "game"
     data = elsewhere / "data"
     state = elsewhere / "state"
@@ -70,7 +72,7 @@ def test_mod_list_runs_alone(tmp_path: Path) -> None:
     )
     (game / "config_player.xml").write_text(
         "<config>\n  <contentpackages>\n    <regularpackages>\n"
-        "      <!--Alpha-->\n      <package\n        path=\"LocalMods/Alpha/filelist.xml\" />\n"
+        '      <!--Alpha-->\n      <package\n        path="LocalMods/Alpha/filelist.xml" />\n'
         "    </regularpackages>\n  </contentpackages>\n</config>",
         encoding="utf-8",
     )
