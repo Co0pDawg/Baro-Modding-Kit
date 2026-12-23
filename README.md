@@ -14,6 +14,7 @@ An agent left to itself guesses how the game works, and Barotrauma rarely tells 
 | [`baro-update-mod`](plugins/baro-modding/skills/baro-update-mod/SKILL.md) | Updating an old mod, checking after a game update, publishing | Mod audit, game version check |
 | [`baro-sub-edit`](plugins/baro-modding/skills/baro-sub-edit/SKILL.md) | Submarine files: wiring, circuits, bots, campaign saves | Unpack, pack, check, compare, wire routing |
 | [`baro-workshop-publish`](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) | Publishing and updating mods on the Steam Workshop, gallery screenshots, Workshop collection | Publisher with a dry run, screenshot inbox, collection sync, Steam uploader |
+| [`baro-mod-list`](plugins/baro-modding/skills/baro-mod-list/SKILL.md) | Enabling, disabling, reordering and swapping mods, Enhanced Mod List separators, profiles, LocalMods cleanup | Mod-list CLI with dry runs, backups, rollback, profiles and safe folder move |
 
 Not using an AI agent? The rule lists are ordinary documents, and the tools are ordinary command-line scripts:
 [item rules](plugins/baro-modding/skills/baro-items/references/rules.md) ·
@@ -24,6 +25,10 @@ Not using an AI agent? The rule lists are ordinary documents, and the tools are 
 ## Publishing to the Workshop
 
 `baro-workshop-publish` uploads a mod the way the game's Publish tab does, from text files you keep in one folder per mod (description, change note, tags in the description's file name), plus a previews folder and per-mod screenshot folders for the Workshop gallery. Your folders go in a config file outside the repo (see [`config.example.json`](plugins/baro-modding/skills/baro-workshop-publish/config.example.json)). It prints the full plan first and uploads only when you add `--yes`. When `collectionId` is set, new mods also join your Workshop collection after publish, and `scripts/collection.py` checks and syncs the collection's items and description on demand. The [skill](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) explains the folder layout, the setup and exactly what an upload changes.
+
+## Managing your mod list
+
+`baro-mod-list` reads and edits Barotrauma's `config_player.xml` together with Enhanced Mod List's `Separators.xml` so load order and section headers stay in sync. It can enable, disable, move, and swap mods between LocalMods and Workshop copies, save and apply named profiles, and move unused LocalMods folders out of the way without following junctions. Your game paths go in a config file outside the repo (see [`config.example.json`](plugins/baro-modding/skills/baro-mod-list/config.example.json)) or on the command line. Every writing command runs as a dry run first, refuses while Barotrauma is running, backs up both files, and edits only `<regularpackages>` in `config_player.xml`. The [skill](plugins/baro-modding/skills/baro-mod-list/SKILL.md) lists all commands and safety checks.
 
 ## Guides
 
