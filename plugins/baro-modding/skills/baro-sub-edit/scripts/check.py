@@ -673,6 +673,19 @@ def _check_tree(
                     )
                 wire_ends[wid].append((item, pin_name, pin.tag))
 
+    # A panel's `disconnectedwires` lists wires the player pulled off it, which the game draws
+    # hanging below the panel. A wire that is also linked to a pin shows as a titleless,
+    # undraggable "(Locked)" wire. Re-linking a wire by script must clear the entry.
+    for item in items:
+        cp = item.find("ConnectionPanel")
+        listed = (cp.get("disconnectedwires") or "") if cp is not None else ""
+        for wid in (w.strip() for w in listed.split(",")):
+            if wid and wire_ends.get(wid):
+                failures.append(
+                    f"wire #{wid} is linked to a pin but also listed in disconnectedwires "
+                    f"of #{item.get('ID')} {item.get('identifier')}"
+                )
+
     spare_wires = 0
     for wid, wire_elem in wires.items():
         end_count = len(wire_ends.get(wid, ()))

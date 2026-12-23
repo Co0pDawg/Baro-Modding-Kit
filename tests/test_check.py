@@ -79,6 +79,12 @@ def test_clean_sub_passes_with_bom_and_crlf() -> None:
             id="pin-not-in-prefab",
         ),
         pytest.param(
+            '<Item identifier="lamp" ID="2" rect="100,0,16,16">\n    <ConnectionPanel>',
+            '<Item identifier="lamp" ID="2" rect="100,0,16,16">\n    <ConnectionPanel disconnectedwires="11">',
+            ["wire #11 is linked to a pin but also listed in disconnectedwires of #2 lamp"],
+            id="disconnected-wire-also-linked",
+        ),
+        pytest.param(
             '<Item identifier="button" ID="3"',
             '<Item identifier="nosuchthing" ID="3"',
             ["unknown prefab for wired item #3 nosuchthing"],

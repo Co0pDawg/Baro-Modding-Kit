@@ -72,6 +72,7 @@ The game loads a sub that breaks these rules without a visible error (at most a 
 | A circuit box's `backingitemid` is a `slot,stack` pair in the box's own component or wire container, not an entity ID. | Treating it as an ID corrupts the box. |
 | An instance's saved property overrides its prefab whenever that property is saved with the item, unless the item has become an override, or stopped being one, since. | A mod update to a placed item's setting never reaches subs that already have it (see the campaign section). |
 | Hiding a wire only stops it being drawn. | Hidden wires still count toward pin limits and still carry signals and power. |
+| A `ConnectionPanel`'s `disconnectedwires` attribute lists wires a player pulled off that panel. Re-linking one of those wires by script must also remove it from the list. | The game draws the wire hanging below the panel as an unnamed "(Locked)" wire that can't be dragged out, because it is also plugged in. It persists across loads. `check.py` flags it. |
 
 ## Route wires along the sub's channels
 
@@ -152,6 +153,8 @@ A campaign keeps its own copy of the sub inside the `.save` file, so updating yo
 5. Replace the save atomically.
 
 **Saved values beat prefab changes.** Properties saved with an item override the prefab, so a mod update that changes a placed item's setting doesn't reach existing saves. Patch the saved attribute, or tell players to re-place the item.
+
+**Read the whole panel, not just its pins.** When a player pulls a wire off a panel in game, the panel remembers it in a `disconnectedwires` attribute, and the wire's other end stays linked on its own panel. To repair that by script, add the `<link>` on the pin and delete the wire's ID from `disconnectedwires`. Doing only the first leaves a phantom hanging wire the player can't remove. A campaign save also holds the live round only once the round starts or ends, so a wire you see in game may be absent from a save read mid-round; have the player exit to the menu first.
 
 **Keep IDs where you can.** `gamesession.xml` points at sub IDs (a crew member's room, the targets of their orders), so keep the campaign's IDs for everything you didn't add.
 
