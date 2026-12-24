@@ -205,7 +205,7 @@ def record_name(prefix: str, version: str) -> str:
     if parsed is None or (parsed.prefix, parsed.version) != (prefix, version):
         raise layout.LayoutError(
             f"no record can be named for {prefix!r} version {version!r}: "
-            "use letters, digits, '.', '-', '+' and '_' in modversion"
+            "a file name cannot hold every character of this modversion"
         )
     return name
 
@@ -271,8 +271,9 @@ def _parse_row(row: re.Match[str]) -> Check:
     if mark == "X":
         mark = PASSED
     # What follows the last " | " is the person's own words, whatever the mark.
-    if " | " in text:
-        text, _, reason = (part.strip() for part in text.rpartition(" | "))
+    # The space keeps an empty last part, so "a | b |" has no reason, instead of "b |".
+    if " | " in f"{text} ":
+        text, _, reason = (part.strip() for part in f"{text} ".rpartition(" | "))
     return Check(row.group("ident"), text, mark, reason)
 
 
@@ -523,8 +524,9 @@ def _says_not_run(lines: list[str]) -> bool:
 def read_script(path: Path) -> list[ScriptRow]:
     """Read every row of a test script's tables that have a `#` column.
 
-    Raises layout.LayoutError when the file cannot be read, has no such row, or has such a table
-    without the leading `|` this reads tables by.
+    A table in a code fence is an example. Raises layout.LayoutError when the file cannot be read or
+    has no such row, and when a table is not written as this reads tables, so no check goes missing:
+    each row starts with `|`, and a line of dashes follows the header.
     """
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -537,7 +539,11 @@ def read_script(path: Path) -> list[ScriptRow]:
     intro: list[tuple[int, list[str]]] = [(0, [])]
     fenced = False
     for number, line in enumerate(lines, start=1):
-        if not line.lstrip().startswith("|"):
+        if fenced or not line.lstrip().startswith("|"):
+            if "#" in header and "|" in line:
+                raise layout.LayoutError(
+                    f"{path}: start the table row on line {number} with '|'"
+                )
             header = []
             if line.lstrip().startswith("```"):
                 fenced = not fenced
@@ -554,6 +560,10 @@ def read_script(path: Path) -> list[ScriptRow]:
         cells = _cells(line)
         if not header:
             header = [cell.casefold() for cell in cells]
+            if number == len(lines) or not _is_rule(_cells(lines[number])):
+                raise layout.LayoutError(
+                    f"{path}: the table on line {number} has no line of dashes under its header"
+                )
         elif "#" in header and not _is_rule(cells):
             # An id that a list of ids cannot hold is still named, never dropped.
             ident = "".join(cells[header.index("#") : header.index("#") + 1])

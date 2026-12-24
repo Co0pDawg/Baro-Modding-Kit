@@ -31,8 +31,9 @@ _DRAFT = re.compile(
     re.IGNORECASE,
 )
 # The record of a package's in-game checks (checks.py): always versioned, and Markdown, not page text.
+# Its version is any modversion a file name can hold, such as "1.0 beta".
 _CHECKS = re.compile(
-    rf"^(?P<prefix>\d+(?P<letter>[a-z]?) .+) - {CHECKS_KIND} (?P<version>[\w.+-]+)\.md$",
+    rf"^(?P<prefix>\d+(?P<letter>[a-z]?) .+) - {CHECKS_KIND} (?P<version>[^<>:\"/\\|?*\x00-\x1f]+)\.md$",
     re.IGNORECASE,
 )
 _REST_VERSION = re.compile(rf"^ (?P<version>{VERSION})(?: \((?P<tags>[^()]*)\))?$")

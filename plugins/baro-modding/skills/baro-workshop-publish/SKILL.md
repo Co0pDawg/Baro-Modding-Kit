@@ -51,7 +51,7 @@ Steam must be running and logged in as an account that owns Barotrauma. The uplo
 
 `publish.py` stops a mod, in the dry run and with `--yes`, until a record shows that its in-game checks were run on exactly the package it would upload. There is no option to skip this.
 
-1. Put the finished package in LocalMods, then make the record. Rows come from `--row`, or by id from the tables of a test script that have a `#` column and start each row with `|` (the `Area` and `Do` cells, or every cell after the id in a table without them). When the mod has a test script, always pass it, so the record can say what was left out:
+1. Put the finished package in LocalMods, then make the record. Rows come from `--row`, or by id from the tables of a test script that have a `#` column, start each row with `|` and are not in a code fence (the `Area` and `Do` cells, or every cell after the id in a table without them). When the mod has a test script, always pass it, so the record can say what was left out:
    ```
    python -I scripts/checks.py new 14 --row "F6: Hold a two-handed item in each hand mode"
    python -I scripts/checks.py new 14 --testing <repo>/TESTING.md --ids F6,U0

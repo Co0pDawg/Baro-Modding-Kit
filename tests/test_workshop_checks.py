@@ -138,6 +138,10 @@ def test_a_record_in_done_does_not_count(desk: Desk) -> None:
             ["- [x] U0: a", "- [skip] F6: b |  "],
             "without a reason, written '- [skip] ID: text | reason'",
         ),
+        (
+            ["- [x] U0: a", "- [skip] F6: hold a | b | "],
+            "without a reason, written '- [skip] ID: text | reason'",
+        ),
         (["- [skip] F6: b | no time"], "no in-game check passed"),
         (["- [x] U0: a", "- [skip] F6: b|no gun"], "skipped without a reason"),
         (["- [x] U0: a", "> - [ ] F6: b"], "line 6 hides a check as a note"),
@@ -753,6 +757,14 @@ def test_ids_a_list_cannot_hold_are_still_named(tmp_path: Path) -> None:
             b"| # | Do |\n|---|---|\n| A1 | Look |\n\n# | Do\n--- | ---\nB1 | Go\n",
             "start each row of the table on line 5 with '|'",
         ),
+        (
+            b"| # | Do |\n|---|---|\n| U0 | Load |\nF6 | Not run |\n| F7 | Go |\n",
+            "start the table row on line 4 with '|'",
+        ),
+        (
+            b"| # | Do |\n|---|---|\n| U0 | Load |\nand then\n| F7 | Not run |\n",
+            "the table on line 5 has no line of dashes under its header",
+        ),
     ],
 )
 def test_a_script_that_would_hide_checks_is_refused(
@@ -762,6 +774,27 @@ def test_a_script_that_would_hide_checks_is_refused(
     path.write_bytes(text)
     with pytest.raises(layout.LayoutError, match=re.escape(message)):
         checks.read_script(path)
+
+
+def test_a_table_in_a_code_fence_is_an_example(tmp_path: Path) -> None:
+    path = tmp_path / "T.md"
+    table = "| # | Do |\n|---|---|\n| {} | Look |\n"
+    path.write_text(
+        f"```\n{table.format('X1')}```\n{table.format('A1')}", encoding="utf-8"
+    )
+    assert [row.ident for row in checks.read_script(path)] == ["A1"]
+
+
+@pytest.mark.parametrize("version", ["1.0 beta", "2.0 (test) - b", "v3"])
+def test_any_version_a_file_name_can_hold_gets_a_record(
+    desk: Desk, version: str
+) -> None:
+    desk.mod("AssignedSuits", "Assigned Suits", version, "42")
+    assert _run(desk, "new", "14", "--row", "U0: a") == 0
+    record = desk.text / PREFIX / RECORD.replace("1.0.1", version)
+    text = record.read_text(encoding="utf-8").replace("- [ ]", "- [x]")
+    record.write_text(text, encoding="utf-8")
+    assert _run(desk, "status", "14") == 0
 
 
 def test_a_version_that_cannot_name_a_file_is_refused(

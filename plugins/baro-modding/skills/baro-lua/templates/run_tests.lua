@@ -339,8 +339,8 @@ for i = 1, #(arg or {}) do
             lines[#lines + 1] = line .. "\n"
         end
         table.sort(lines)
-        real_print(string.format("engine members: %d names; %d objects made by clr_object without a type are not in them",
-            #lines, untyped_objects))
+        real_print(string.format("engine members: %d names; %d objects made by clr_object without a type "
+            .. "are not in them", #lines, untyped_objects))
         if #lines == 0 then
             -- An older list left in place would be checked as if it were this run's.
             os.remove(path)
