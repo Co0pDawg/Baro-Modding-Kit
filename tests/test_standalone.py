@@ -12,10 +12,10 @@ import sys
 
 import pytest
 
-from conftest import SKILLS
+from conftest import SKILLS, find_lua
 from subfixtures import CLEAN_SUB, PREFABS
 
-LUA = shutil.which("lua") or shutil.which("lua5.2")
+LUA = find_lua()
 
 
 def _copy(skill: str, tmp_path: Path) -> Path:

@@ -41,13 +41,22 @@ Find the engine limit that XML can't get past first. Use Lua only for that one t
    pwsh -NoProfile -File <this skill>/scripts/run_moonsharp.ps1 -Script tests/run_tests.lua
    ```
 
-   The second one matters more. Sorting, `#`, number printing and speed all differ. It exits with 0 when the tests pass, 1 when they fail and 2 when it can't find LuaCs or the script; add `-Dll "<path>"` if LuaCs is somewhere unusual.
-4. Break the code on purpose and confirm a test fails.
-5. Then test in game. Offline tests can't show you the real engine: hooks that never fire, UI, network and saves need a real run.
+   `lua` must be 5.2 or later; on 5.1 the script stops with exit code 2 and says so. The second one matters more. Sorting, `#`, number printing and speed all differ. It exits with 0 when the tests pass, 1 when they fail and 2 when it can't find LuaCs or the script; add `-Dll "<path>"` if LuaCs is somewhere unusual.
+4. Check that the engine names your stubs use exist in the installed game (PowerShell 7; `-GameDir` defaults to `BAROTRAUMA_DIR`). A misspelled member in a stub makes a test pass on something the game doesn't have:
+
+   ```
+   lua tests/run_tests.lua --engine-members engine-members.txt
+   pwsh -NoProfile -File <this skill>/scripts/check_engine.ps1 -Members engine-members.txt -GameDir "<Barotrauma folder>"
+   ```
+
+   The list holds only what you name: give `clr_object` the full C# type as its second argument, and wrap static classes and enums in `engine_type`. The checker prints a `MISSING` line with close matches for each unknown type, member or wrong enum number, and exits with 0 when all were found, 1 when something is missing and 2 when it couldn't check. Add `-Verbose` for each member's C# type and `-Server` for the dedicated server. **It proves names and enum numbers only**, not what a member does, whether a collection arrives as a table or an iterator, or whether LuaCs lets Lua reach it. LuaCs's own `Hook`, `Timer` and `Game` and DLC types aren't covered, so don't name them. Run it again after a game update.
+5. Break the code on purpose and confirm a test fails.
+6. Then test in game. Offline tests can't show you the real engine: hooks that never fire, UI, network and saves need a real run.
 
 ## Before calling it done
 
 - [ ] Tests pass on both interpreters, and luacheck is clean
+- [ ] `check_engine.ps1` finds every engine name the stubs use in the installed game
 - [ ] Every hook and patch has its own identifier and its own `pcall`, and logs a failure once
 - [ ] `parameterTypes` is given for every overloaded method you patch
 - [ ] State changes happen only on the server or in single player, and server message handlers check who sent the message

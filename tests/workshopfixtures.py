@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import checks
 import layout
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 64
@@ -82,6 +83,34 @@ class Desk:
                 "</contentpackage>\r\n"
             ).encode()
         )
+        return path
+
+    def record(
+        self,
+        selector: str,
+        *rows: str,
+        package: Path | None = None,
+        game: str = GAME_VERSION,
+    ) -> Path:
+        """Write the checks record for the mod's package as a person marked it.
+
+        `rows` are whole record lines; without any, one passed check. `package` names the
+        LocalMods folder when the mod's name does not pick one.
+        """
+        mod = layout.resolve_selector(self.text, selector)
+        mods = layout.local_mods(self.local)
+        [local] = (
+            layout.package_at(mods, package)
+            if package is not None
+            else layout.match_local_mod(mods, mod.name)
+        )
+        path = mod.folder / f"{mod.prefix} - in-game checks {local.version}.md"
+        lines = [
+            f"Package: sha256:{checks.package_hash(local.folder)}",
+            f"Game: {game}",
+            *(rows or ["- [x] A1: Load a round"]),
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path
 
     def set_collection(

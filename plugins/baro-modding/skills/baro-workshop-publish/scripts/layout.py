@@ -19,6 +19,7 @@ from typing import TypedDict
 
 CONFIG_KEYS = ("gameDir", "localMods", "textRoot", "previewRoot", "screenshotRoot")
 DRAFT_KINDS = ("description", "change note")
+CHECKS_KIND = "in-game checks"
 VERSION = r"\d+(?:\.\d+)+"
 
 _FOLDER = re.compile(r"^(?P<num>\d+)\s+(?P<name>.+)$")
@@ -26,6 +27,11 @@ _SELECTOR = re.compile(r"^(?P<num>\d+)(?P<letter>[a-z]?)$", re.IGNORECASE)
 _DRAFT = re.compile(
     r"^(?P<prefix>(?P<num>\d+)(?P<letter>[a-z]?) (?P<name>.+)) - "
     r"(?P<kind>description|change note)(?P<rest>.*)\.txt$",
+    re.IGNORECASE,
+)
+# The record of a package's in-game checks (checks.py): always versioned, and Markdown, not page text.
+_CHECKS = re.compile(
+    rf"^(?P<prefix>\d+(?P<letter>[a-z]?) .+) - {CHECKS_KIND} (?P<version>[\w.+-]+)\.md$",
     re.IGNORECASE,
 )
 _REST_VERSION = re.compile(rf"^ (?P<version>{VERSION})(?: \((?P<tags>[^()]*)\))?$")
@@ -124,7 +130,7 @@ def loose(name: str) -> str:
 
 @dataclass(frozen=True)
 class Draft:
-    """One description or change note file named by the layout's rules."""
+    """One description, change note or in-game checks file named by the layout's rules."""
 
     path: Path
     prefix: str
@@ -135,7 +141,17 @@ class Draft:
 
 
 def parse_draft(path: Path) -> Draft | None:
-    """Parse a draft file name, or return None when it is not a description or change note."""
+    """Parse a draft file name, or return None when it is none of the layout's kinds."""
+    checks = _CHECKS.match(path.name)
+    if checks is not None:
+        return Draft(
+            path=path,
+            prefix=checks.group("prefix"),
+            letter=checks.group("letter").lower(),
+            kind=CHECKS_KIND,
+            version=checks.group("version"),
+            tags=None,
+        )
     m = _DRAFT.match(path.name)
     if m is None:
         return None
@@ -259,6 +275,57 @@ def filelist_attrs(path: Path) -> dict[str, str]:
     return {k.lower(): v for k, v in root.attrib.items()}
 
 
+_PROLOG = re.compile(
+    r"\A(?:\ufeff|\s|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>]*>)*", re.DOTALL
+)
+_START_TAG = re.compile(
+    r"<(?P<tag>[\w:.-]+)(?P<attrs>(?:\s+[\w:.-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))*)(?P<tail>\s*/?>)"
+)
+_ATTR = re.compile(
+    r"(?P<lead>\s+)(?P<name>[\w:.-]+)(?P<eq>\s*=\s*)(?P<q>[\"'])(?P<value>.*?)(?P=q)",
+    re.DOTALL,
+)
+
+
+def _escape(value: str, quote: str) -> str:
+    out = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return out.replace(quote, "&quot;" if quote == '"' else "&apos;")
+
+
+def set_root_attributes(
+    xml_text: str, values: dict[str, str], remove: tuple[str, ...] = ()
+) -> str:
+    """Set and remove attributes on the root element's start tag only, leaving the rest byte for byte.
+
+    Names match case-insensitively; an existing attribute keeps its place, quote style and spelling;
+    a new one is added after the last attribute. Raises ValueError when no root start tag is found.
+    """
+    start = _PROLOG.match(xml_text)
+    pos = start.end() if start else 0
+    tag = _START_TAG.match(xml_text, pos)
+    if tag is None:
+        raise ValueError("no root element start tag")
+    pending = {k.lower(): (k, v) for k, v in values.items()}
+    drop = {r.lower() for r in remove}
+    pieces = []
+    for attr in _ATTR.finditer(tag.group("attrs")):
+        key = attr.group("name").lower()
+        if key in drop:
+            continue
+        if key in pending:
+            _, value = pending.pop(key)
+            q = attr.group("q")
+            pieces.append(
+                f"{attr.group('lead')}{attr.group('name')}{attr.group('eq')}{q}{_escape(value, q)}{q}"
+            )
+        else:
+            pieces.append(attr.group(0))
+    for name, value in pending.values():
+        pieces.append(f' {name}="{_escape(value, chr(34))}"')
+    new_tag = f"<{tag.group('tag')}{''.join(pieces)}{tag.group('tail')}"
+    return xml_text[: tag.start()] + new_tag + xml_text[tag.end() :]
+
+
 @dataclass(frozen=True)
 class LocalMod:
     """A package in LocalMods."""
@@ -307,6 +374,18 @@ def match_local_mod(
             return by_id
     want = loose(mod_name)
     return [m for m in mods if loose(m.name) == want]
+
+
+def package_at(mods: list[LocalMod], folder: Path) -> list[LocalMod]:
+    """Return the package in `folder` (inside LocalMods or not), or nothing when it has none."""
+    found = [m for m in mods if m.folder.resolve() == folder.resolve()]
+    if not found and (folder / "filelist.xml").is_file():
+        found = [
+            m
+            for m in local_mods(folder.parent)
+            if m.folder.resolve() == folder.resolve()
+        ]
+    return found
 
 
 def near_matches(mods: list[LocalMod], mod_name: str, count: int = 3) -> list[LocalMod]:

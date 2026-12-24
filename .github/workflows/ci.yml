@@ -50,6 +50,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y lua5.2
       - run: lua5.2 plugins/baro-modding/skills/baro-lua/templates/run_tests.lua
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest
+      - name: Engine-name list and version guard
+        run: python -m pytest -q -rs tests/test_check_engine.py -k lua
 
   moonsharp:
     name: Lua test skeleton (MoonSharp 2.0.0)
@@ -80,6 +86,15 @@ jobs:
           pwsh -NoProfile -File plugins/baro-modding/skills/baro-lua/scripts/run_moonsharp.ps1 -Dll $env:MOONSHARP_DLL -Script $failing
           if ($LASTEXITCODE -ne 1) { throw "expected exit code 1, got $LASTEXITCODE" }
           exit 0
+      - name: Fetch Mono.Cecil 0.11.6 from NuGet (the version the game ships)
+        run: |
+          $pkg = Join-Path $env:RUNNER_TEMP "mono.cecil.0.11.6.nupkg"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Mono.Cecil/0.11.6" -OutFile $pkg
+          $hash = (Get-FileHash -Algorithm SHA256 $pkg).Hash
+          if ($hash -ne "D2A23832AAA948BA9A01ACC42B5726E34C5F995958F1B30D45C0E7C70B3A72D5") { throw "unexpected package hash $hash" }
+          $dest = Join-Path $env:RUNNER_TEMP "cecil"
+          Expand-Archive -Path $pkg -DestinationPath $dest
+          "MONO_CECIL_DLL=$(Join-Path $dest 'lib/netstandard2.0/Mono.Cecil.dll')" >> $env:GITHUB_ENV
       - run: python -m pip install pytest
-      - name: Runner exit-code tests
-        run: python -m pytest -q -rs tests/test_run_moonsharp.py
+      - name: Runner exit-code and engine-name tests
+        run: python -m pytest -q -rs tests/test_run_moonsharp.py tests/test_check_engine.py

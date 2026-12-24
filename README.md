@@ -10,10 +10,10 @@ An agent left to itself guesses how the game works, and Barotrauma rarely tells 
 | --- | --- | --- |
 | [`baro-items`](plugins/baro-modding/skills/baro-items/SKILL.md) | Item XML: overrides, effects, containers, recipes, balance | Rules only |
 | [`baro-bot-ai`](plugins/baro-modding/skills/baro-bot-ai/SKILL.md) | Crew bots: orders, priorities, turrets, cleaning up, diving gear | Rules only |
-| [`baro-lua`](plugins/baro-modding/skills/baro-lua/SKILL.md) | Lua mods for LuaCs: hooks, multiplayer, speed, testing | Test runner for the game's own Lua interpreter, test template, luacheck config |
+| [`baro-lua`](plugins/baro-modding/skills/baro-lua/SKILL.md) | Lua mods for LuaCs: hooks, multiplayer, speed, testing | Test runner for the game's own Lua interpreter, engine-name check for test stubs, test template, luacheck config |
 | [`baro-update-mod`](plugins/baro-modding/skills/baro-update-mod/SKILL.md) | Updating an old mod, checking after a game update, publishing | Mod audit, game version check |
 | [`baro-sub-edit`](plugins/baro-modding/skills/baro-sub-edit/SKILL.md) | Submarine files: wiring, circuits, bots, campaign saves | Unpack, pack, check, compare, wire routing |
-| [`baro-workshop-publish`](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) | Publishing and updating mods on the Steam Workshop, gallery screenshots, Workshop collection | Publisher with a dry run, screenshot inbox, collection sync, Steam uploader |
+| [`baro-workshop-publish`](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) | Publishing and updating mods on the Steam Workshop, gallery screenshots, Workshop collection | Publisher with a dry run, in-game checks record, screenshot inbox, collection sync, Steam uploader |
 | [`baro-mod-list`](plugins/baro-modding/skills/baro-mod-list/SKILL.md) | Enabling, disabling, reordering and swapping mods, installing Workshop updates, Enhanced Mod List separators, profiles, LocalMods cleanup | Mod-list CLI with dry runs, backups, rollback, profiles and safe folder move |
 
 Not using an AI agent? The rule lists are ordinary documents, and the tools are ordinary command-line scripts:
@@ -24,7 +24,7 @@ Not using an AI agent? The rule lists are ordinary documents, and the tools are 
 
 ## Publishing to the Workshop
 
-`baro-workshop-publish` uploads a mod the way the game's Publish tab does, from text files you keep in one folder per mod (description, change note, tags in the description's file name), plus a previews folder and per-mod screenshot folders for the Workshop gallery. Your folders go in a config file outside the repo (see [`config.example.json`](plugins/baro-modding/skills/baro-workshop-publish/config.example.json)). It prints the full plan first and uploads only when you add `--yes`. When `collectionId` is set, new mods also join your Workshop collection after publish, and `scripts/collection.py` checks and syncs the collection's items and description on demand. The [skill](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) explains the folder layout, the setup and exactly what an upload changes.
+`baro-workshop-publish` uploads a mod the way the game's Publish tab does, from text files you keep in one folder per mod (description, change note, tags in the description's file name), plus a previews folder and per-mod screenshot folders for the Workshop gallery. Your folders go in a config file outside the repo (see [`config.example.json`](plugins/baro-modding/skills/baro-workshop-publish/config.example.json)). It prints the full plan first and uploads only when you add `--yes`. It refuses a mod until a person has marked the in-game checks for exactly that package as run, in a record file made with `scripts/checks.py`. When `collectionId` is set, new mods also join your Workshop collection after publish, and `scripts/collection.py` checks and syncs the collection's items and description on demand. The [skill](plugins/baro-modding/skills/baro-workshop-publish/SKILL.md) explains the folder layout, the setup and exactly what an upload changes.
 
 ## Managing your mod list
 
@@ -53,7 +53,7 @@ Then ask for what you want in plain words: "audit this mod against the current g
 - Barotrauma installed. The tools read item data from your own copy; none of it is included here.
 - Python 3.10 or later for the mod and submarine tools. Nothing else to install, except PowerShell 7 to install Workshop updates with `baro-mod-list`.
 - For the Workshop publisher: Windows x64, the .NET 8 SDK and Steam. Its setup script fetches [Steamworks.NET](https://github.com/rlabrecque/Steamworks.NET) (checked against a pinned hash); Pillow is optional, for shrinking large screenshots.
-- For Lua mods: [LuaCs](https://github.com/evilfactory/LuaCsForBarotrauma), plus Lua 5.2 and [luacheck](https://github.com/lunarmodules/luacheck) to test outside the game. The runner for the game's own Lua interpreter needs Windows and PowerShell 7.
+- For Lua mods: [LuaCs](https://github.com/evilfactory/LuaCsForBarotrauma), plus Lua 5.2 and [luacheck](https://github.com/lunarmodules/luacheck) to test outside the game. The runner for the game's own Lua interpreter needs Windows and PowerShell 7; the engine-name check needs PowerShell 7 and the installed game.
 
 Setting `BAROTRAUMA_DIR` to your game folder saves passing it each time. On Windows:
 
