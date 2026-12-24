@@ -513,7 +513,7 @@ def read_script(path: Path) -> list[ScriptRow]:
     rows: list[ScriptRow] = []
     header: list[str] = []
     # The text so far under each open heading, by level: a subsection keeps what its section said, but
-    # not what the document's title or opening says, which is about all of it.
+    # not what stands under the document's title, unless the table does too.
     intro: list[tuple[int, list[str]]] = [(0, [])]
     fenced = False
     for number, line in enumerate(lines, start=1):
@@ -533,14 +533,8 @@ def read_script(path: Path) -> list[ScriptRow]:
             # An id that a list of ids cannot hold is still named, never dropped.
             ident = "".join(cells[header.index("#") : header.index("#") + 1])
             ident = " ".join(ident.replace(",", ";").split()) or f"line {number}"
-            said = _plain(
-                [
-                    text
-                    for level, part in intro
-                    if level > 1 or len(intro) == 1
-                    for text in part
-                ]
-            )
+            sections = [part for level, part in intro[:-1] if level > 1]
+            said = _plain([text for part in [*sections, intro[-1][1]] for text in part])
             rows.append(ScriptRow(ident, number, header, cells, said))
     if not rows:
         raise layout.LayoutError(f"{path} has no table row with a '#' column")

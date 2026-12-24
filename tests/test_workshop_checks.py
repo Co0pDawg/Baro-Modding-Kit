@@ -734,3 +734,12 @@ def test_an_id_used_twice_in_the_script_stays_listed(tmp_path: Path) -> None:
     )
     ids = checks.left_out(checks.read_script(path), [checks.Check("F6", "Look")])
     assert ids[0] == ["F6"]
+
+
+def test_a_table_right_under_the_title_has_the_titles_text(tmp_path: Path) -> None:
+    path = tmp_path / "T.md"
+    path.write_text(
+        "# Script\nNot run in game.\n\n| # | Do |\n|---|---|\n| A1 | Look |\n",
+        encoding="utf-8",
+    )
+    assert checks.left_out(checks.read_script(path), []) == (["A1"], [], ["A1"])
