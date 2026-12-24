@@ -5,7 +5,7 @@ description: Publish or update Barotrauma mods on the Steam Workshop from prepar
 
 # Publishing mods to the Steam Workshop
 
-`scripts/publish.py` turns "publish 10, 14 and 16" into one command. It reads the mod's text files and its LocalMods package, prints exactly what it would send, and uploads only with `--yes`. `scripts/screens.py` collects screenshots for the Workshop gallery. `scripts/collection.py` checks and syncs a Workshop collection's items and description. The upload itself is done by `uploader/`, a small .NET program that uses Steamworks.NET; it is the only part that talks to Steam.
+`scripts/publish.py` turns "publish 10, 14 and 16" into one command. It reads the mod's text files and its LocalMods package, prints exactly what it would send, and uploads only with `--yes`. It refuses a mod whose in-game checks were not run on exactly that package; `scripts/checks.py` makes and reads their record. `scripts/screens.py` collects screenshots for the Workshop gallery. `scripts/collection.py` checks and syncs a Workshop collection's items and description. The upload itself is done by `uploader/`, a small .NET program that uses Steamworks.NET; it is the only part that talks to Steam.
 
 Publishing is public and hard to take back. Always run the dry run first and show it to the person. Only run `--yes` when they have read the plan and asked for it. Never pick between candidate files yourself: when the plan says several files fit, ask which one.
 
@@ -33,6 +33,7 @@ Steam must be running and logged in as an account that owns Barotrauma. The uplo
   14 Locker Labels/
     14 Locker Labels - description 1.0.1.txt     update: optional, only when the page changes
     14 Locker Labels - change note 1.0.1.txt     update: the version must equal filelist.xml's modversion
+    14 Locker Labels - in-game checks 1.0.1.md   new mods too: made by checks.py, marked by a person
   06 Tool Pack/
     06d Tool Pack Arm - change note 1.2.1.txt    a folder may hold several packages, one letter each
 <previewRoot>/18 Supply Crates.png          the new mod's preview
@@ -46,9 +47,41 @@ Steam must be running and logged in as an account that owns Barotrauma. The uplo
 - The LocalMods package is the one whose filelist `name` matches the mod name (the name in the draft file names without their number and optional letter, e.g. `06d Tool Pack Arm` -> `Tool Pack Arm`, falling back to the folder name only when there are no drafts; case, `&amp;` and punctuation ignored). Once a mod has been published, the item id in its screenshot folder's `.published.json` picks between packages first. No match or several matches stop the mod with near matches listed; pass `--mod-dir`.
 - Tags must be Barotrauma's own Workshop tags (case ignored): submarine, item, monster, mission, outpost, beacon station, wreck, ruin, weapons, medical, equipment, art, event set, total conversion, game mode, gameplay mechanics, environment, item assembly, language, qol, client-side, server-side, outdated, library. Anything else stops the mod.
 
+## The in-game checks record
+
+`publish.py` stops a mod, in the dry run and with `--yes`, until a record shows that its in-game checks were run on exactly the package it would upload. There is no option to skip this.
+
+1. Put the finished package in LocalMods, then make the record. Rows come from `--row`, or by id from the tables of a test script that have a `#` column, start each row with `|` and are not in a code fence (the `Area` and `Do` cells, or every cell after the id in a table without them). When the mod has a test script, always pass it, so the record can say what was left out:
+   ```
+   python -I scripts/checks.py new 14 --row "F6: Hold a two-handed item in each hand mode"
+   python -I scripts/checks.py new 14 --testing <repo>/TESTING.md --ids F6,U0
+   ```
+2. A person does each check in the game and marks its row in the file:
+   ```
+   - [ ] F6: text                       not run: the mod stops
+   - [x] F6: text                       passed
+   - [fail] F6: text                    failed: the mod stops
+   - [skip] F6: text | reason           not run on purpose; without a reason the mod stops
+   ```
+3. `python -I scripts/checks.py status 14` says whether the record is enough and lists each open row.
+
+The record also holds a `Checks:` line with every id chosen and, from the test script, `Not included:` with every id left out and `Not included, never run in game:` with those whose row says it was not run ("not run", "never been tested", "untested" and the like). `Not included, maybe never run in game:` has the rows whose section says that in the text above the table, which may cover only some of them. Without a script it says `Not included: unknown (no test script given)`. `new`, `status` and the plan print these, the never-run ones first. They inform and don't stop the mod: the person decides.
+
+**An agent may create the record, but must never mark a row**, not even for a check it believes passes: the marks say what a person saw in the game. No command marks rows either. **An agent must also never remove, reword or comment out a row, or edit the `Checks:` and `Not included` lines.** Before the person tests, and again before they decide on `--yes`, show them which checks you left out, the never-run ones first, and ask whether any should be added. Show them the skipped rows and their reasons too.
+
+- The mod stops when there is no record for the filelist's `modversion`, the record cannot be read or holds a line that is not a row, a heading, a `>` note or one of the lines `new` wrote, a row is hidden in a note or heading, the rows are not exactly those on the `Checks:` line, a row is not run or failed, a skip has no reason after its last ` | `, or no row passed.
+- It also stops when any uploaded file changed after the record was made (`Package:` is a hash over them). Then run the checks again on a new record: `checks.py new 14 --again --force` writes the same checks, all not run, and keeps the `Not included` lines. If the test script changed too, use `--testing` and `--ids` again, so those lines are current. Without `--force`, `new` keeps a record that has marked rows. Only `name`, `modversion`, `gameversion`, `steamworkshopid`, `expectedhash` and `installtime` on the root of `filelist.xml` may change, because publishing rewrites them; a failed first upload is retried on the same record.
+- A record made on another game version (`Game:`) is a warning. So is a record of another `modversion` still in the folder, with its failed and open rows named: decide whether they belong on this version's record.
+- When several LocalMods packages match, pass the same `--mod-dir` to `checks.py` as to `publish.py`.
+- `--only-check-steam` needs no record.
+- The gate is in `publish.py` only. The game's own Publish tab uploads without looking at the record.
+
 ## Commands
 
 ```
+python -I scripts/checks.py new 14 --row "F6: ..."  record the checks to run on the package now in LocalMods
+python -I scripts/checks.py new 14 --again --force  the same checks again, all not run, after the package changed
+python -I scripts/checks.py status 14              whether the record allows a publish, and each open check
 python -I scripts/publish.py 10 14 16 06d          dry run: one plan per mod, every problem listed
 python -I scripts/publish.py 14 --yes              upload the mods whose plan has no problem
 python -I scripts/publish.py 14 --only-check-steam read the item's current title, tags, visibility and version
@@ -63,7 +96,7 @@ python -I scripts/collection.py sync --description --yes  also update the collec
 
 The person can also drop `.png` or `.jpg` files into `<screenshotRoot>/<NN[x] Mod Name>/` (named like the drafts' prefix, package letter included) directly. Every image there that is not yet in `.published.json` is added to the gallery on the next upload; nothing is ever removed from the gallery. Images of 1 MB or more are shrunk to JPEG copies (at most 1920 px wide) in a temporary folder; the originals are never changed. Screenshots never replace the main preview.
 
-A mod stops (the others go on, and the exit code is 1) when, among other checks: Barotrauma is running (or the process check fails); a selector or LocalMods package cannot be resolved or is repeated; a title or `modversion` is missing/invalid or the title is over 128 bytes; the description or change note is not valid UTF-8, empty, or over 8000 bytes (CRLF counted); a tag is unknown or the tag list is empty; the versions disagree or the change note is already in `done/`; a new mod has no preview; a "new" mod already has a Workshop id in `.published.json` or published text in `done/` (add `steamworkshopid` back to `filelist.xml`, or delete the record if the Workshop item was removed on purpose); an update's Workshop item belongs to another Steam account; a preview is not a PNG/JPEG under 1 MB or a gallery image cannot be read or shrunk; or any file choice is ambiguous.
+A mod stops (the others go on, and the exit code is 1) when, among other checks: Barotrauma is running (or the process check fails); a selector or LocalMods package cannot be resolved or is repeated; a title or `modversion` is missing/invalid or the title is over 128 bytes; the description or change note is not valid UTF-8, empty, or over 8000 bytes (CRLF counted); a tag is unknown or the tag list is empty; the versions disagree or the change note is already in `done/`; the in-game checks record is missing, unfinished or for another package; a new mod has no preview; a "new" mod already has a Workshop id in `.published.json` or published text in `done/` (add `steamworkshopid` back to `filelist.xml`, or delete the record if the Workshop item was removed on purpose); an update's Workshop item belongs to another Steam account; a preview is not a PNG/JPEG under 1 MB or a gallery image cannot be read or shrunk; or any file choice is ambiguous.
 
 ## What an upload does
 
@@ -72,7 +105,7 @@ Mirroring the game's Publish tab (Barotrauma 1.15.38.1, `PublishTab.cs`, client 
 1. Copies the LocalMods package to a temporary staging folder, skipping dot-files, dot-folders and `*.tmp` files. Only the staged `filelist.xml` is changed: `name` = title, `modversion`, `gameversion` = the installed game's version (from `Barotrauma.deps.json`); `expectedhash` and `installtime` are removed (an empty hash skips the game's load check; a wrong one is fatal).
 2. New mod: creates the Workshop item, prints its id, and writes its `steamworkshopid` into the LocalMods `filelist.xml` at once, so a failed upload is retried as an update instead of creating a second item. If that write fails, nothing is uploaded. After any failed first upload, publish.py checks the filelist: if the id is there it prints the full retry command; if not, it says to add the id by hand first. It also marks the item as pending in `.published.json`, so the retry goes on even if Steam cannot list the half-made item yet.
 3. Sets title, description (if any), language (english), metadata `gameversion=…;modversion=…`, tags (if given), visibility (new items public like the game, updates unchanged unless `--visibility`), content, preview (if any), and adds gallery images. Then submits with the change note and shows progress.
-4. After success: writes `modversion`, `steamworkshopid` and `gameversion` into the LocalMods `filelist.xml` (other attributes and the file's formatting kept, `expectedhash`/`installtime` dropped as the game does), moves the used description and change note into `done/`, records the gallery images in `.published.json`, adds a newly published public item to `collectionId` when configured, and prints the item's link. The collection step never fails the publish: when it fails it prints a `collection: FAILED` line with the command that finishes the job, and the exit code stays as it was. If one of the local after-steps fails after the upload, the others still run and the mod is reported as failed with the step named. If Steam says the Workshop legal agreement needs accepting, the item stays hidden until it is accepted on that page.
+4. After success: writes `modversion`, `steamworkshopid` and `gameversion` into the LocalMods `filelist.xml` (other attributes and the file's formatting kept, `expectedhash`/`installtime` dropped as the game does), moves the used description, change note and checks record into `done/`, records the gallery images in `.published.json`, adds a newly published public item to `collectionId` when configured, and prints the item's link. The collection step never fails the publish: when it fails it prints a `collection: FAILED` line with the command that finishes the job, and the exit code stays as it was. If one of the local after-steps fails after the upload, the others still run and the mod is reported as failed with the step named. If Steam says the Workshop legal agreement needs accepting, the item stays hidden until it is accepted on that page.
 
 It never publishes to another app, never removes items from a collection, and never removes gallery images.
 

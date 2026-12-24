@@ -13,9 +13,12 @@ Overrides, for one SEL only: --description FILE, --change-note FILE, --preview F
 The config (default %APPDATA%/baro-workshop-publish/config.json, see config.example.json) names
 the game, LocalMods, Workshop Text, preview and screenshot folders. The rules for which files are
 used are in ../SKILL.md. A mod with any problem is skipped; the others go ahead.
+Every mod needs a record of its in-game checks for exactly the package being uploaded, made with
+checks.py and marked by a person; there is no option to go without it.
 After an upload: the LocalMods filelist.xml gets modversion, steamworkshopid and gameversion
-and drops expectedhash and installtime (as the game does), the used description and change note
-move into done/, and uploaded gallery images are recorded in the screenshot folder's .published.json.
+and drops expectedhash and installtime (as the game does), the used description, change note and
+checks record move into done/, and uploaded gallery images are recorded in the screenshot
+folder's .published.json.
 With collectionId configured, a new public item is then added to that Workshop collection; a
 failure there prints a FAILED line with the collection.py command to finish it and leaves the
 exit code unchanged.
@@ -46,8 +49,10 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import checks
 import layout
 import screens
+from layout import set_root_attributes
 
 # SteamManager.Workshop.Tags (BarotraumaClient/ClientSource/Steam/Workshop.cs): case-insensitive,
 # otherwise exact. The game sends the selected ones in lower case.
@@ -113,6 +118,7 @@ class Plan:
     gallery: list[Path] = field(default_factory=list)
     visibility: str | None = None
     game_version: str = ""
+    checks: checks.Verdict | None = None
     collection_id: str | None = None
     collection_title: str | None = None
     collection_problem: str | None = None
@@ -264,13 +270,7 @@ def plan_mod(
         record = screens.PublishedRecord(workshopId=None, images=[], pending=False)
 
     if ov.mod_dir is not None:
-        found = [m for m in mods if m.folder.resolve() == ov.mod_dir.resolve()]
-        if not found and (ov.mod_dir / "filelist.xml").is_file():
-            found = [
-                m
-                for m in layout.local_mods(ov.mod_dir.parent)
-                if m.folder.resolve() == ov.mod_dir.resolve()
-            ]
+        found = layout.package_at(mods, ov.mod_dir)
         if not found:
             plan.problems.append(f"--mod-dir {ov.mod_dir} has no readable filelist.xml")
             return plan
@@ -337,6 +337,11 @@ def plan_mod(
     _warn_other_shot_folders(plan, Path(config["screenshotRoot"]), mod)
     _pick_text(plan, mod, ov, version=plan.version)
     _pick_images(plan, config, mod, ov, record)
+    plan.checks = checks.evaluate(
+        mod, local, game_version, checks.new_command(selector, ov.mod_dir)
+    )
+    plan.problems += plan.checks.problems
+    plan.warnings += plan.checks.warnings
     if ov.visibility is not None:
         plan.visibility = ov.visibility
     elif plan.new:
@@ -562,6 +567,8 @@ def format_plan(plan: Plan) -> list[str]:
                 if plan.collection_unchecked is not None:
                     collection += f"; could not check the collection ({plan.collection_unchecked})"
             lines.append(f"  collection:   {collection}")
+    if plan.checks is not None:
+        lines += [f"  {line}" for line in plan.checks.summary()]
     lines += [f"  warning: {w}" for w in plan.warnings]
     lines += [f"  STOP: {p}" for p in plan.problems]
     return lines
@@ -589,57 +596,6 @@ def build_job(
         "modVersion": plan.version,
         "language": language,
     }
-
-
-_PROLOG = re.compile(
-    r"\A(?:\ufeff|\s|<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>]*>)*", re.DOTALL
-)
-_START_TAG = re.compile(
-    r"<(?P<tag>[\w:.-]+)(?P<attrs>(?:\s+[\w:.-]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))*)(?P<tail>\s*/?>)"
-)
-_ATTR = re.compile(
-    r"(?P<lead>\s+)(?P<name>[\w:.-]+)(?P<eq>\s*=\s*)(?P<q>[\"'])(?P<value>.*?)(?P=q)",
-    re.DOTALL,
-)
-
-
-def _escape(value: str, quote: str) -> str:
-    out = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    return out.replace(quote, "&quot;" if quote == '"' else "&apos;")
-
-
-def set_root_attributes(
-    xml_text: str, values: dict[str, str], remove: tuple[str, ...] = ()
-) -> str:
-    """Set and remove attributes on the root element's start tag only, leaving the rest byte for byte.
-
-    Names match case-insensitively; an existing attribute keeps its place, quote style and spelling;
-    a new one is added after the last attribute. Raises ValueError when no root start tag is found.
-    """
-    start = _PROLOG.match(xml_text)
-    pos = start.end() if start else 0
-    tag = _START_TAG.match(xml_text, pos)
-    if tag is None:
-        raise ValueError("no root element start tag")
-    pending = {k.lower(): (k, v) for k, v in values.items()}
-    drop = {r.lower() for r in remove}
-    pieces = []
-    for attr in _ATTR.finditer(tag.group("attrs")):
-        key = attr.group("name").lower()
-        if key in drop:
-            continue
-        if key in pending:
-            _, value = pending.pop(key)
-            q = attr.group("q")
-            pieces.append(
-                f"{attr.group('lead')}{attr.group('name')}{attr.group('eq')}{q}{_escape(value, q)}{q}"
-            )
-        else:
-            pieces.append(attr.group(0))
-    for name, value in pending.values():
-        pieces.append(f' {name}="{_escape(value, chr(34))}"')
-    new_tag = f"<{tag.group('tag')}{''.join(pieces)}{tag.group('tail')}"
-    return xml_text[: tag.start()] + new_tag + xml_text[tag.end() :]
 
 
 def rewrite_local_filelist(
@@ -961,7 +917,7 @@ def publish_one(
     timeout_minutes: float = DEFAULT_TIMEOUT_MINUTES,
 ) -> bool:
     """Upload one ready plan and do the after-steps. Returns True only when all of it worked."""
-    if plan.local is None or plan.text is None:
+    if plan.local is None or plan.text is None or plan.checks is None:
         raise ValueError("plan is not ready")
     timeout_arg = f"{timeout_minutes:g}"
     live_title: str | None = None
@@ -1009,6 +965,14 @@ def publish_one(
         except (screens.PrepareError, OSError) as err:
             print(f"  STOP: {err}")
             return False
+        # Planning may be long past (an earlier mod's upload, the Steam check, the images),
+        # so this is the last thing before the uploader copies the package.
+        changed = checks.evaluate(
+            plan.text, plan.local, plan.game_version, plan.checks.command
+        ).problems
+        if changed:
+            print("\n".join(f"  STOP: {problem}" for problem in changed))
+            return False
         job_path = Path(tmp) / "job.json"
         job_path.write_text(
             json.dumps(build_job(plan, gallery), indent=2), encoding="utf-8"
@@ -1053,7 +1017,8 @@ def publish_one(
             f"  filelist.xml: modversion {plan.version}, steamworkshopid {workshop_id}"
         )
     text_folder = plan.text.folder
-    used = [p for p in (plan.description, plan.change_note) if p is not None]
+    texts = (plan.description, plan.change_note, plan.checks.path)
+    used = [p for p in texts if p is not None]
     step(
         "moving the text into done/",
         lambda: print(

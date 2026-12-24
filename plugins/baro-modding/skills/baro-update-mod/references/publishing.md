@@ -26,13 +26,13 @@ Keep the text in the repo, so it changes with the mod. Steam limits a descriptio
 
 To publish from the command line instead of the game's Publish tab, use the `baro-workshop-publish` skill: new items go Public by default, and `--visibility private` gives the Hidden-first flow below.
 
-1. Finish the in-game test.
+1. Finish the in-game test. `publish.py` refuses a mod without a record of its in-game checks for exactly the package it would upload: make one with `checks.py new`, then a person runs the checks and marks each row in the file. An agent never marks, removes or rewords rows, and tells the person which checks of the test script it left out, never-run ones first. The game's own Publish tab doesn't look at the record, so finish the checks before using it too.
 2. Publish as Hidden.
 3. The game writes a `steamworkshopid` into `filelist.xml`. Commit it. Without it the next upload creates a second Workshop item.
 4. Publish add-ons the same way, and set their Required Items on the Steam page by hand.
 5. Turn off your local copy, subscribe to your own mod, and test that.
 6. Switch to Public. If you keep a Workshop collection, run `collection.py sync --yes` (in `baro-workshop-publish`) to add it there.
 
-For each update, raise the mod version, write a change note and add a changelog entry.
+For each update, raise the mod version, write a change note, add a changelog entry and run the in-game checks again on the new package.
 
 `altnames` in `filelist.xml` helps the game find a renamed mod, but only in local copies: a Workshop install replaces that line with its own (`Workshop.cs:493-506`). Choose the name before you publish.

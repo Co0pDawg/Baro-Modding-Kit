@@ -2,11 +2,23 @@
 -- mod's Lua, and replace the example tests. Run it on reference Lua and on MoonSharp (what the game uses):
 --   lua tests/run_tests.lua
 --   pwsh -NoProfile -File <this skill>/scripts/run_moonsharp.ps1 -Script tests/run_tests.lua
--- It prints one FAIL line per failed check, a summary, and exits 1 when anything failed.
+-- It prints one FAIL line per failed check, a summary, and exits 1 when anything failed, or 2 on Lua 5.1.
+-- To check the engine names the stubs use against the installed game (names and enum numbers only):
+--   lua tests/run_tests.lua --engine-members engine-members.txt
+--   pwsh -NoProfile -File <this skill>/scripts/check_engine.ps1 -Members engine-members.txt
 --
 -- The stubs below stand in for the engine: they copy how values reach Lua in game (a C# List is a fresh table
 -- copy, other collections are iterators, enums are numbers, a missing member is an error), but they are not
 -- the engine. Passing here does not prove the mod works: an in-game run is still needed.
+
+-- The game's Lua has table.pack and table.unpack; Lua 5.1 does not. MoonSharp's _VERSION does not tell.
+if not (table.pack and table.unpack) then
+    io.stderr:write("run_tests.lua needs Lua 5.2 or later, but " .. (arg and arg[-1] or "this interpreter")
+        .. " is " .. tostring(_VERSION) .. " without table.pack and table.unpack: "
+        .. "run it with the full path of a newer lua\n")
+    io.stderr:flush()
+    os.exit(2)
+end
 
 local script_dir = (arg and arg[0] or ""):match("^(.*)[/\\][^/\\]*$") or "."
 -- The file under test, relative to this script. MoonSharp has no package.path, so load files with loadfile.
@@ -38,6 +50,28 @@ end
 
 -- Engine stubs -----------------------------------------------------------------------------------
 
+-- The names the stubs claim the game has, as the lines --engine-members writes, and how many objects were
+-- made without a type name, so their members are not among them.
+local engine_names = {}
+local untyped_objects = 0
+
+-- Notes that the C# type `type_name` (its full name, a nested type as Outer+Nested) has these members, and
+-- returns them. Use it for a static class; with is_enum the values are its numbers and are checked too.
+-- Name only the game's own types: LuaCs's Hook, Timer and Game are not in the game's files.
+local function engine_type(type_name, members, is_enum)
+    for key, value in pairs(members) do
+        local line = type_name .. "\t" .. tostring(key)
+        if is_enum then
+            if type(value) ~= "number" or value ~= math.floor(value) then
+                error(type_name .. "." .. tostring(key) .. " is not a whole number: " .. tostring(value), 2)
+            end
+            line = line .. "\t" .. string.format("%d", value)
+        end
+        engine_names[line] = true
+    end
+    return members
+end
+
 -- A C# List or array as Lua sees it: a new table copy on every read, so changing it changes nothing in game.
 local function clr_list(values)
     local copy = {}
@@ -48,7 +82,13 @@ local function clr_list(values)
 end
 
 -- A game object as Lua sees it: reading or writing a member it does not have is an error, not nil.
-local function clr_object(members)
+-- type_name (optional) is its C# type, for --engine-members.
+local function clr_object(members, type_name)
+    if type_name then
+        engine_type(type_name, members)
+    else
+        untyped_objects = untyped_objects + 1
+    end
     return setmetatable({}, {
         __index = function(_, key)
             if members[key] == nil then
@@ -89,7 +129,8 @@ local function clr_enumerable(values, opts)
 end
 
 -- Enums arrive as numbers (Character.cs).
-local CHARACTER_TEAM_TYPE = { None = 0, Team1 = 1, Team2 = 2, FriendlyNPC = 3 }
+local CHARACTER_TEAM_TYPE = engine_type("Barotrauma.CharacterTeamType",
+    { None = 0, Team1 = 1, Team2 = 2, FriendlyNPC = 3 }, true)
 
 local world = {}
 
@@ -131,11 +172,15 @@ local function reset_stubs(opts)
         end,
     }
     -- CharacterList is a List<Character>: every read returns a new table copy. Any other member is an error,
-    -- as on the game's own static class; add the members your mod uses.
+    -- as on the game's own static class; add the members your mod uses, each as a function that returns the
+    -- member's value (for a method, the method itself).
+    local static_members = engine_type("Barotrauma.Character", {
+        CharacterList = function() return clr_list(world.characters) end,
+    })
     Character = setmetatable({}, {
         __index = function(_, key)
-            if key == "CharacterList" then
-                return clr_list(world.characters)
+            if static_members[key] then
+                return static_members[key]()
             end
             error("cannot access field " .. tostring(key) .. " of static userdata Character", 2)
         end,
@@ -170,7 +215,7 @@ local function advance(seconds)
 end
 
 local function make_character(team, is_dead)
-    return clr_object({ TeamID = team, IsDead = is_dead == true })
+    return clr_object({ TeamID = team, IsDead = is_dead == true }, "Barotrauma.Character")
 end
 
 -- Loads the mod with print captured; returns the module table the file returns.
@@ -285,6 +330,33 @@ test("Timer.Wait stub runs a callback once its delay passes", function()
     advance(5)
     eq("still once", ran, 1)
 end)
+
+for i = 1, #(arg or {}) do
+    if arg[i] == "--engine-members" then
+        local path = assert(arg[i + 1], "--engine-members needs a file name")
+        local lines = {}
+        for line in pairs(engine_names) do
+            lines[#lines + 1] = line .. "\n"
+        end
+        table.sort(lines)
+        real_print(string.format("engine members: %d names; %d objects made by clr_object without a type "
+            .. "are not in them", #lines, untyped_objects))
+        if #lines == 0 then
+            -- An older list left in place would be checked as if it were this run's.
+            os.remove(path)
+            local left = io.open(path, "r")
+            if left then
+                left:close()
+                error("cannot delete the older list " .. path)
+            end
+            real_print("engine members: nothing to write, " .. path .. " was not made: give the stubs type names")
+        else
+            local file = assert(io.open(path, "w"))
+            assert(file:write(table.concat(lines)))
+            assert(file:close())
+        end
+    end
+end
 
 real_print(string.format("%d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)

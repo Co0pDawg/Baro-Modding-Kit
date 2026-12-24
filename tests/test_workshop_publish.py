@@ -46,6 +46,7 @@ def _new_mod(desk: Desk) -> None:
     )
     desk.preview("18 Supply Lines.png")
     desk.mod("SupplyLines", "Supply Lines", "0.1.0")
+    desk.record("18")
 
 
 def _update_mod(desk: Desk) -> None:
@@ -59,6 +60,7 @@ def _update_mod(desk: Desk) -> None:
         "14 Assigned Suits", "14 Assigned Suits - description (QOL).txt", where="done"
     )
     desk.mod("AssignedSuits", "Assigned Suits", "1.0.1", "3855798324")
+    desk.record("14")
 
 
 # Selectors
@@ -117,6 +119,16 @@ def test_parse_draft_kinds() -> None:
         None,
         None,
     )
+    d = layout.parse_draft(Path("06d EK Arm - in-game checks 1.0.7.md"))
+    assert d is not None and (d.prefix, d.letter, d.kind, d.version, d.tags) == (
+        "06d EK Arm",
+        "d",
+        "in-game checks",
+        "1.0.7",
+        None,
+    )
+    assert layout.parse_draft(Path("06d EK Arm - in-game checks 1.0.7.txt")) is None
+    assert layout.parse_draft(Path("06d EK Arm - in-game checks.md")) is None
     assert layout.parse_draft(Path("17 Mod - change log.txt")) is None
     assert layout.parse_draft(Path("UPDATE 02 Hold Fire - change note.txt")) is None
 
@@ -154,6 +166,7 @@ def test_update_plan_keeps_tags_preview_and_visibility(desk: Desk) -> None:
 def test_update_description_is_optional_and_tags_come_from_its_name(desk: Desk) -> None:
     desk.draft("14 Suits", "14 Suits - change note 1.0.1.txt")
     desk.mod("Suits", "Suits", "1.0.1", "1")
+    desk.record("14")
     plan = _plan(desk, "14")
     assert plan.ok and plan.description is None and plan.tags is None
     desk.draft("14 Suits", "14 Suits - description 1.0.1 (Item, qol).txt")
@@ -191,6 +204,7 @@ def test_several_candidates_stop_and_overrides_resolve(desk: Desk) -> None:
     note = desk.draft(folder, "23 Modules - change note, 30 modules.txt")
     desk.preview("23 Modules.png")
     desk.mod("Modules", "Modules", "0.1.0")
+    desk.record("23")
     plan = _plan(desk, "23")
     assert sum("several description files fit" in p for p in plan.problems) == 1
     assert sum("several change note files fit" in p for p in plan.problems) == 1
@@ -304,6 +318,7 @@ def test_ambiguous_or_missing_local_mod_stops_with_candidates(desk: Desk) -> Non
             "EKUtilityArm (EK Utility H&H - Engineering Arm); pass --mod-dir"
         )
     ]
+    desk.record("06d", package=desk.local / "EKUtilityArm")
     plan = _plan(desk, "06d", publish.Overrides(mod_dir=desk.local / "EKUtilityArm"))
     assert plan.ok, plan.problems
     desk.draft("10 Slot", "10 Slot - change note 1.1.1.txt")
@@ -324,6 +339,7 @@ def test_recorded_id_picks_between_same_named_packages(desk: Desk) -> None:
     (folder / ".published.json").write_text(
         json.dumps({"workshopId": "9", "images": []}), encoding="utf-8"
     )
+    desk.record("10", package=desk.local / "B")
     plan = _plan(desk, "10")
     assert plan.ok, plan.problems
     assert plan.local is not None and plan.local.folder.name == "B"
@@ -440,6 +456,7 @@ def test_publish_one_runs_the_after_steps(
     ) == [
         "18 Supply Lines - change note.txt",
         "18 Supply Lines - description (Gameplay mechanics, QOL).txt",
+        "18 Supply Lines - in-game checks 0.1.0.md",
     ]
     record = screens.load_published(shots)
     assert record["workshopId"] == "42" and [i["file"] for i in record["images"]] == [
@@ -877,6 +894,7 @@ def test_relative_paths_resolved_from_another_cwd(
     (rel_mod / "filelist.xml").write_text(
         '<contentpackage name="Supply Lines" modversion="0.1.0" />', encoding="utf-8"
     )
+    desk.record("18", package=rel_mod)
     monkeypatch.chdir(work)
     monkeypatch.setattr(publish, "game_running", lambda: False)
     seen_jobs: list[dict[str, Any]] = []
@@ -1057,6 +1075,7 @@ def test_temp_cleanup_error_after_upload_still_runs_the_after_steps(
     ) == [
         "18 Supply Lines - change note.txt",
         "18 Supply Lines - description (Gameplay mechanics, QOL).txt",
+        "18 Supply Lines - in-game checks 0.1.0.md",
     ]
 
 
@@ -1250,6 +1269,7 @@ def test_format_plan_new_and_update_fields(desk: Desk) -> None:
     assert f"gallery:      s1.jpg (13 bytes) (from {shots})" in new_lines
     assert "visibility:   public" in new_lines
     assert "collection:   not configured" in new_lines
+    assert "  checks: 1 passed, 0 skipped" in new_lines
 
     desk.set_collection("3853003996")
     configured_lines = "\n".join(publish.format_plan(_plan(desk, "18")))
@@ -1258,6 +1278,7 @@ def test_format_plan_new_and_update_fields(desk: Desk) -> None:
 
     desk.draft("14 Suits", "14 Suits - change note 1.0.1.txt", "1.0.1: fix.\r\n")
     desk.mod("Suits", "Suits", "1.0.1", "3855798324")
+    desk.record("14")
     upd_lines = "\n".join(publish.format_plan(_plan(desk, "14")))
     assert "== 14 Suits: READY" in upd_lines
     assert (
@@ -1428,6 +1449,7 @@ def test_stop_repeats_keys_on_workshop_id_and_local_folder(desk: Desk) -> None:
     desk.draft("06 EK", "06b EK Addon - change note 1.0.0.txt")
     desk.mod("EKBase", "EK Base", "1.0.0", "555")
     desk.mod("EKAddon", "EK Addon", "1.0.0", "555")
+    desk.record("06a")
     p1 = _plan(desk, "06a")
     p2 = _plan(desk, "06b")
     publish.stop_repeats([p1, p2])

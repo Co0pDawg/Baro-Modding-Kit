@@ -5,7 +5,7 @@ namespace BaroWorkshopUpload.Core;
 
 /// <summary>
 /// Edits the root start tag of a Barotrauma filelist.xml as text, so comments, the BOM, line endings
-/// and every other byte stay as they were (the same rules as publish.py's set_root_attributes).
+/// and every other byte stay as they were (the same rules as layout.py's set_root_attributes).
 /// </summary>
 public static partial class FilelistEditor
 {
