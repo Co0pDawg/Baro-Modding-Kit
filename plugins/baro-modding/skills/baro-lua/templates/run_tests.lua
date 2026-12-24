@@ -62,6 +62,9 @@ local function engine_type(type_name, members, is_enum)
     for key, value in pairs(members) do
         local line = type_name .. "\t" .. tostring(key)
         if is_enum then
+            if type(value) ~= "number" or value ~= math.floor(value) then
+                error(type_name .. "." .. tostring(key) .. " is not a whole number: " .. tostring(value), 2)
+            end
             line = line .. "\t" .. string.format("%d", value)
         end
         engine_names[line] = true
@@ -169,7 +172,8 @@ local function reset_stubs(opts)
         end,
     }
     -- CharacterList is a List<Character>: every read returns a new table copy. Any other member is an error,
-    -- as on the game's own static class; add the members your mod uses.
+    -- as on the game's own static class; add the members your mod uses, each as a function that returns the
+    -- member's value (for a method, the method itself).
     local static_members = engine_type("Barotrauma.Character", {
         CharacterList = function() return clr_list(world.characters) end,
     })
@@ -335,16 +339,21 @@ for i = 1, #(arg or {}) do
             lines[#lines + 1] = line .. "\n"
         end
         table.sort(lines)
-        real_print(string.format("engine members: %d names; %d clr_object stubs named no type and are not in them",
+        real_print(string.format("engine members: %d names; %d objects made by clr_object without a type are not in them",
             #lines, untyped_objects))
         if #lines == 0 then
             -- An older list left in place would be checked as if it were this run's.
             os.remove(path)
+            local left = io.open(path, "r")
+            if left then
+                left:close()
+                error("cannot delete the older list " .. path)
+            end
             real_print("engine members: nothing to write, " .. path .. " was not made: give the stubs type names")
         else
             local file = assert(io.open(path, "w"))
-            file:write(table.concat(lines))
-            file:close()
+            assert(file:write(table.concat(lines)))
+            assert(file:close())
         end
     end
 end

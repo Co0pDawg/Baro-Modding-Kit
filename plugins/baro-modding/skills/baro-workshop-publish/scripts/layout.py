@@ -1,7 +1,8 @@
 """Read the publisher's config and the Workshop text layout: selectors, drafts and LocalMods packages.
 
 The layout (one folder per mod under textRoot, drafts at the top level, published text in done/) is
-described in ../SKILL.md. Nothing here writes a file; publish.py and screens.py do the writing.
+described in ../SKILL.md. Nothing here writes a file; publish.py, checks.py and screens.py do
+the writing.
 """
 
 from __future__ import annotations

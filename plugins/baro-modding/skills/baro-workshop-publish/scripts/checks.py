@@ -64,24 +64,19 @@ _IDENT = re.compile(r"[^\s:|,]+")
 _CELL_END = re.compile(r"(?<!\\)\|")
 _RULE_CELL = re.compile(r":?-+:?")
 _NUMBERED = re.compile(r"(?P<part>.*?)(?P<number>0|[1-9]\d*)")
-# How a test script says a check was not run in the game: "Not run in game", "Not run.", "(not run)",
-# "has not been run". "does not run" is about something else.
-_NOT_RUN_TEXT = re.compile(
-    r"(?<!does )(?<!do )(?<!did )(?<!will )\bnot run\b|\bnot been run\b|\bnever run\b",
+# How a test script says a check, or some checks of a section, were not run in the game. It is read
+# widely: naming a check too many costs a glance, and missing one hides it. "does not run" is about
+# something else. Markdown signs and line breaks are taken out first (_plain).
+_DONE = r"(?:run|tested|tried|checked|played|confirmed|verified)"
+_SAYS_NOT_RUN = re.compile(
+    r"(?<!do )(?<!does )(?<!will )(?<!can )(?<!could )(?<!must )(?<!should )(?<!would )"
+    rf"\b(?:not|never) {_DONE}\b"
+    rf"|(?:\bnot|\bnever|n't) (?:yet )?been (?:{_DONE}|called)\b"
+    rf"|(?:\bnot yet|\byet to be|\b(?:is|are|was|were)n't(?: yet)?) (?:{_DONE}|called)\b"
+    r"|\buntested\b"
+    r"|\bno (?:other )?(?:row|check)s? (?:is|are|was|were|has been|have been) confirmed\b"
+    rf"|\bnone (?:of|is|are|was|were|has|have)\b[^.]{{0,60}}\b{_DONE}\b",
     re.IGNORECASE,
-)
-# The same for the text of a section, read widely: naming a check too many costs a glance, and missing
-# one hides it. Markdown signs and line breaks are taken out first (_plain).
-_DONE = r"(?:run|called|tested|tried|checked|played|confirmed|verified)"
-_SECTION_NOT_RUN = re.compile(
-    _NOT_RUN_TEXT.pattern
-    + rf"|(?:\bnot|\bnever|n't) (?:yet )?been {_DONE}\b|\bnot yet {_DONE}\b|\byet to be {_DONE}\b"
-    rf"|\bnot (?:tested|played|confirmed|verified)\b|\buntested\b"
-    r"|\bno (?:other )?(?:row|check)s? (?:is|are|was|were|has been|have been) confirmed\b",
-    re.IGNORECASE,
-)
-_NONE_RUN = re.compile(
-    r"\bnone of [^.]{0,60}\b(?:run|tested|confirmed)\b", re.IGNORECASE
 )
 NO_IDENTS = "none"
 NO_SCRIPT = "unknown (no test script given)"
@@ -275,7 +270,8 @@ def _parse_row(row: re.Match[str]) -> Check:
     mark, text, reason = row.group("mark"), row.group("text"), ""
     if mark == "X":
         mark = PASSED
-    if mark == SKIPPED and " | " in text:
+    # What follows the last " | " is the person's own words, whatever the mark.
+    if " | " in text:
         text, _, reason = (part.strip() for part in text.rpartition(" | "))
     return Check(row.group("ident"), text, mark, reason)
 
@@ -362,6 +358,23 @@ def new_command(selector: str, mod_dir: Path | None = None) -> str:
     return f'checks.py new "{selector}"{where}'
 
 
+def _unused(path: Path) -> str:
+    """Return the warning for a record of another version, with its failed and open checks."""
+    try:
+        record = read_record(path)
+    except layout.LayoutError as err:
+        return f"not used: {err}"
+    marks = ((FAILED, "failed"), (NOT_RUN, "not run"))
+    open_rows = [
+        f"{word}: {', '.join(row.ident for row in record.marked(mark))}"
+        for mark, word in marks
+        if record.marked(mark)
+    ]
+    return f"not used: {path.name}" + (
+        f" ({'; '.join(open_rows)})" if open_rows else ""
+    )
+
+
 def evaluate(
     mod: layout.ModText, local: layout.LocalMod, game_version: str, command: str
 ) -> Verdict:
@@ -370,11 +383,10 @@ def evaluate(
     `command` is new_command's text, for the problems a new record solves.
     """
     verdict = Verdict(command)
-    fits = [
-        d.path
-        for d in mod.drafts
-        if d.kind == layout.CHECKS_KIND and d.version == local.version
-    ]
+    records = [d for d in mod.drafts if d.kind == layout.CHECKS_KIND]
+    fits = [d.path for d in records if d.version == local.version]
+    # A check that failed on a version that never went out must not vanish with its number.
+    verdict.warnings += [_unused(d.path) for d in records if d.version != local.version]
     if len(fits) != 1:
         if fits:
             why = f"several records of in-game checks for {local.version}"
@@ -443,6 +455,8 @@ def _new_check(ident: str, text: str) -> Check:
         raise layout.LayoutError(
             f"check id {ident!r} may not hold spaces, ',', ':' or '|'"
         )
+    if ident == NO_IDENTS:
+        raise layout.LayoutError(f"check id {ident!r} stands for an empty list")
     text = " ".join(text.replace("|", "/").split())
     if not text:
         raise layout.LayoutError(f"check {ident} has no text")
@@ -462,6 +476,11 @@ def _cells(line: str) -> list[str]:
     if not cells[-1].strip():
         cells.pop()
     return [cell.strip().replace("\\|", "|") for cell in cells]
+
+
+def _is_rule(cells: list[str]) -> bool:
+    """Return True for the cells of the line of dashes under a table's header."""
+    return all(_RULE_CELL.fullmatch(cell) for cell in cells)
 
 
 @dataclass(frozen=True)
@@ -497,14 +516,15 @@ def _plain(lines: list[str]) -> str:
     return " ".join(re.sub(r"[*_`]", "", text).replace("\u2019", "'").split())
 
 
-def _says_not_run(section: str) -> bool:
-    return bool(_SECTION_NOT_RUN.search(section) or _NONE_RUN.search(section))
+def _says_not_run(lines: list[str]) -> bool:
+    return _SAYS_NOT_RUN.search(_plain(lines)) is not None
 
 
 def read_script(path: Path) -> list[ScriptRow]:
     """Read every row of a test script's tables that have a `#` column.
 
-    Raises layout.LayoutError when the file cannot be read or has no such row.
+    Raises layout.LayoutError when the file cannot be read, has no such row, or has such a table
+    without the leading `|` this reads tables by.
     """
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -521,6 +541,11 @@ def read_script(path: Path) -> list[ScriptRow]:
             header = []
             if line.lstrip().startswith("```"):
                 fenced = not fenced
+            elif not fenced and "|" in line and _is_rule(_cells(line)):
+                if number > 1 and "#" in _cells(lines[number - 2]):
+                    raise layout.LayoutError(
+                        f"{path}: start each row of the table on line {number - 1} with '|'"
+                    )
             elif not fenced and _HEADING.match(line):
                 level = len(line) - len(line.lstrip("#"))
                 intro = [part for part in intro if part[0] < level] + [(level, [])]
@@ -529,10 +554,12 @@ def read_script(path: Path) -> list[ScriptRow]:
         cells = _cells(line)
         if not header:
             header = [cell.casefold() for cell in cells]
-        elif "#" in header and not all(_RULE_CELL.fullmatch(cell) for cell in cells):
+        elif "#" in header and not _is_rule(cells):
             # An id that a list of ids cannot hold is still named, never dropped.
             ident = "".join(cells[header.index("#") : header.index("#") + 1])
-            ident = " ".join(ident.replace(",", ";").split()) or f"line {number}"
+            ident = " ".join(ident.replace(",", ";").split())
+            if ident in ("", NO_IDENTS):
+                ident = f"line {number}"
             sections = [part for level, part in intro[:-1] if level > 1]
             said = _plain([text for part in [*sections, intro[-1][1]] for text in part])
             rows.append(ScriptRow(ident, number, header, cells, said))
@@ -575,9 +602,9 @@ def left_out(
     # An id the script uses twice stays listed: one --row cannot stand for both.
     twice = {i for i, n in Counter(row.ident for row in script).items() if n > 1}
     rest = [row for row in script if row.ident not in have or row.ident in twice]
-    never = [row for row in rest if _NOT_RUN_TEXT.search(" | ".join(row.cells))]
+    never = [row for row in rest if _says_not_run([" | ".join(row.cells)])]
     said = {row.ident for row in never}
-    maybe = [r for r in rest if r.ident not in said and _says_not_run(r.intro)]
+    maybe = [r for r in rest if r.ident not in said and _says_not_run([r.intro])]
     return (
         list(dict.fromkeys(row.ident for row in rest)),
         list(dict.fromkeys(row.ident for row in never)),
@@ -659,6 +686,7 @@ def _status(verdict: Verdict, prefix: str) -> int:
     if verdict.record is not None:
         lines += [
             f"    {'failed' if row.mark == FAILED else 'not run'} {row.ident}: {row.text}"
+            + (f" | {row.reason}" if row.reason else "")
             for row in verdict.record.rows
             if row.mark in (NOT_RUN, FAILED)
         ]

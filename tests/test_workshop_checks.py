@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 from datetime import datetime
@@ -12,6 +13,7 @@ import checks
 import layout
 import publish
 import pytest
+import screens
 from conftest import PUBLISH_SCRIPTS
 from workshopfixtures import GAME_VERSION, Desk
 
@@ -98,6 +100,20 @@ def test_no_record_stops(desk: Desk) -> None:
     desk.record("14").rename(desk.text / PREFIX / RECORD.replace("1.0.1", "1.0.0"))
     [problem] = _plan(desk).problems
     assert problem.startswith("no record of in-game checks for 1.0.1")
+
+
+def test_a_record_of_another_version_is_named_with_its_open_checks(desk: Desk) -> None:
+    rows = ("- [x] U0: a", "- [fail] F6: b | crashed", "- [ ] F7: c")
+    old = desk.record("14", *rows)
+    kept = old.with_name(RECORD.replace("1.0.1", "1.0.0"))
+    old.rename(kept)
+    desk.record("14")
+    plan = _plan(desk)
+    assert plan.ok, plan.problems
+    assert plan.warnings == [f"not used: {kept.name} (failed: F6; not run: F7)"]
+    kept.write_text("- [?] F6: b\n", encoding="utf-8")
+    [warning] = _plan(desk).warnings
+    assert warning.startswith(f"not used: {kept.name} is malformed")
 
 
 def test_a_record_in_done_does_not_count(desk: Desk) -> None:
@@ -398,6 +414,24 @@ def test_a_package_changed_after_planning_is_not_uploaded(
     assert "STOP: the package changed after" in capsys.readouterr().out
 
 
+def test_a_package_changed_while_the_images_are_prepared_is_not_uploaded(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.record("14")
+    plan = _plan(desk)
+
+    def prepare(*_: Any) -> list[Path]:
+        (_package(desk) / "Items" / "new.xml").write_bytes(b"<Items />")
+        return []
+
+    calls: list[str] = []
+    monkeypatch.setattr(publish, "run_uploader", _uploader(calls))
+    monkeypatch.setattr(screens, "prepare", prepare)
+    assert not publish.publish_one(plan, desk.root / "x.exe", datetime(2026, 12, 23))
+    assert calls == ["check"]
+    assert "STOP: the package changed after" in capsys.readouterr().out
+
+
 def test_a_failed_first_upload_retries_on_the_same_record(tmp_path: Path) -> None:
     desk = Desk(tmp_path)
     desk.draft("18 Lines", "18 Lines - description (QOL).txt")
@@ -551,6 +585,12 @@ def test_new_reads_a_table_without_area_and_do(desk: Desk) -> None:
         ("It has not been run.", True),
         ("Never run in game", True),
         ("The Lua does not run on a client.", False),
+        ("Untested in multiplayer.", True),
+        ("**Not** run in game.", True),
+        ("Hasn't been run.", True),
+        ("Not checked in game.", True),
+        ("Did not run in game.", True),
+        ("The script must not run twice.", False),
         ("Run once in game.", False),
     ],
 )
@@ -641,6 +681,7 @@ def test_new_keeps_a_marked_record_unless_forced(desk: Desk, mark: str) -> None:
         (["--row", "no id"], 'is not "ID: what to do"'),
         (["--row", "two words: text"], "may not hold spaces"),
         (["--row", "F6: "], "has no text"),
+        (["--row", "none: a"], "stands for an empty list"),
         (["--row", "F6: a", "--row", "F6: b"], "given more than once: F6"),
         (["--testing", "T", "--ids", "F9"], "has no check F9"),
         (["--testing", "T", "--ids", "F7"], "it has 5 cells for 4 columns"),
@@ -671,6 +712,56 @@ def test_new_needs_one_package_and_takes_mod_dir(
     assert _run(desk, "new", "14", "--row", "U0: a", "--mod-dir", str(other)) == 0
     record = checks.read_record(desk.text / PREFIX / RECORD)
     assert record.package == _hash_of(other)
+
+
+def test_new_takes_the_package_with_the_recorded_workshop_id(desk: Desk) -> None:
+    other = desk.mod("Copy", "Assigned Suits", "1.0.1", "43")
+    shots = Path(desk.config["screenshotRoot"]) / PREFIX
+    shots.mkdir(parents=True, exist_ok=True)
+    screens.record_published(shots, "43", [], datetime(2026, 1, 1))
+    assert _run(desk, "new", "14", "--row", "U0: a") == 0
+    record = checks.read_record(desk.text / PREFIX / RECORD)
+    assert record.package == _hash_of(other)
+
+
+def test_a_failure_note_stays_out_of_the_check_when_it_is_run_again(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    record = desk.record("14", "- [fail] F6: Hold a gun | crashed twice")
+    assert _run(desk, "status", "14") == 1
+    assert "failed F6: Hold a gun | crashed twice" in capsys.readouterr().out
+    assert _run(desk, "new", "14", "--again", "--force") == 0
+    assert checks.read_record(record).rows == [checks.Check("F6", "Hold a gun")]
+
+
+def test_ids_a_list_cannot_hold_are_still_named(tmp_path: Path) -> None:
+    path = tmp_path / "T.md"
+    path.write_text(
+        "| # | Do |\n|---|---|\n| | Look |\n| A,B | Go |\n| none | Run |\n",
+        encoding="utf-8",
+    )
+    ids = checks.left_out(checks.read_script(path), [])
+    assert ids == (["line 3", "A;B", "line 5"], [], [])
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (b"\xff\xfe", "cannot read"),
+        (b"| ID | Do |\n|---|---|\n| A1 | Look |\n", "no table row with a '#' column"),
+        (
+            b"| # | Do |\n|---|---|\n| A1 | Look |\n\n# | Do\n--- | ---\nB1 | Go\n",
+            "start each row of the table on line 5 with '|'",
+        ),
+    ],
+)
+def test_a_script_that_would_hide_checks_is_refused(
+    tmp_path: Path, text: bytes, message: str
+) -> None:
+    path = tmp_path / "T.md"
+    path.write_bytes(text)
+    with pytest.raises(layout.LayoutError, match=re.escape(message)):
+        checks.read_script(path)
 
 
 def test_a_version_that_cannot_name_a_file_is_refused(
@@ -710,6 +801,11 @@ def test_checks_runs_in_isolated_mode_and_prints_non_ascii(tmp_path: Path) -> No
         ("It has **not** been\n  > run in game.", True),
         ("Not yet run.", True),
         ("Untested in multiplayer.", True),
+        ("These weren't run.", True),
+        ("It wasn\u2019t tested.", True),
+        ("Never tested.", True),
+        ("Not checked in game.", True),
+        ("None were run.", True),
         ("Every row was run in game.", False),
         ("The Lua does not run on a client.", False),
     ],

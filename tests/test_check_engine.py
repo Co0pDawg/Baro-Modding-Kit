@@ -266,6 +266,8 @@ def test_server_reads_the_server_dll(game: Path, tmp_path: Path) -> None:
         (["A.B\tC\tone"], "line 1 is not"),
         (["A.B\tC\t1\t2"], "line 1 is not"),
         (["A.B C"], "line 1 is not"),
+        (["A.B\tC "], "line 1 has a space around a name"),
+        ([" A.B\tC"], "line 1 has a space around a name"),
         (["A.B\tC"], "Barotrauma.dll not found"),
     ],
 )
@@ -316,11 +318,14 @@ def test_reference_lua_writes_the_engine_names(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip().endswith("passed, 0 failed")
     assert out.read_text(encoding="utf-8").splitlines() == TEMPLATE_NAMES
-    assert "engine members: 7 names; 0 clr_object stubs named no type" in result.stdout
+    assert (
+        "engine members: 7 names; 0 objects made by clr_object without a type"
+        in result.stdout
+    )
 
 
 @needs_lua
-def test_stubs_without_a_type_are_counted_and_an_empty_list_is_not_written(
+def test_lua_stubs_without_a_type_are_counted_and_an_empty_list_is_not_written(
     tmp_path: Path,
 ) -> None:
     text = TEMPLATE.read_text(encoding="utf-8")
@@ -333,7 +338,10 @@ def test_stubs_without_a_type_are_counted_and_an_empty_list_is_not_written(
     script.write_text(partly, encoding="utf-8")
     result = _execute(LUA, script, "--engine-members", out)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "engine members: 5 names; 9 clr_object stubs named no type" in result.stdout
+    assert (
+        "engine members: 5 names; 9 objects made by clr_object without a type"
+        in result.stdout
+    )
     assert len(out.read_text(encoding="utf-8").splitlines()) == 5
 
     # No stub names a type: the list of the run before must not stay behind either.
@@ -343,9 +351,21 @@ def test_stubs_without_a_type_are_counted_and_an_empty_list_is_not_written(
     script.write_text(plain, encoding="utf-8")
     result = _execute(LUA, script, "--engine-members", out)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "engine members: 0 names; 9 clr_object" in result.stdout
+    assert "engine members: 0 names; 9 objects" in result.stdout
     assert "nothing to write" in result.stdout
     assert not out.exists()
+
+
+@needs_lua
+def test_lua_stub_enum_values_must_be_whole_numbers(tmp_path: Path) -> None:
+    text = TEMPLATE.read_text(encoding="utf-8")
+    broken = text.replace("Team1 = 1", "Team1 = 1.5", 1)
+    assert broken != text
+    script = tmp_path / "run_tests.lua"
+    script.write_text(broken, encoding="utf-8")
+    result = _execute(LUA, script)
+    assert result.returncode != 0
+    assert "CharacterTeamType.Team1 is not a whole number: 1.5" in result.stderr
 
 
 @needs_moonsharp

@@ -10,6 +10,7 @@ public static class Staging
     /// Copies <paramref name="source"/> into the empty or missing folder <paramref name="destination"/>,
     /// skipping every file and folder whose name starts with '.' (as the game does) and any *.tmp file.
     /// Files are copied byte for byte: unlike the game, no XML is re-saved, except filelist.xml by <see cref="Create"/>.
+    /// staged_files in scripts/checks.py hashes the same files for the release gate: change both together.
     /// </summary>
     public static void CopyTree(string source, string destination)
     {

@@ -45,12 +45,16 @@ function Read-MemberClaim {
     foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
         $number++
         if (-not $line.Trim()) { continue }
-        $parts = @($line.Split("`t") | ForEach-Object { $_.Trim() })
+        $parts = @($line.Split("`t"))
         $value = [decimal]0
         $isEnum = $parts.Count -eq 3
         if ($parts.Count -notin 2, 3 -or $parts -contains "" -or ($isEnum -and -not [decimal]::TryParse(
                     $parts[2], [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$value))) {
             throw "$Path line ${number} is not Type<TAB>Member or Type<TAB>EnumValue<TAB>number: $line"
+        }
+        # A stub with a space in a name would not work in game either, so it is not corrected here.
+        if (@($parts | Where-Object { $_ -cne $_.Trim() }).Count -gt 0) {
+            throw "$Path line ${number} has a space around a name: '$line'"
         }
         if ($seen.Add($parts -join "`t")) {
             [pscustomobject]@{ Type = $parts[0]; Member = $parts[1]; Value = $(if ($isEnum) { $value }) }

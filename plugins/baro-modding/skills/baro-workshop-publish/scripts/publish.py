@@ -957,13 +957,6 @@ def publish_one(
                 f"  STOP: cannot read item {plan.workshop_id}: {check.get('error', check)}"
             )
             return False
-    # Planning may be long past (an earlier mod's upload, the Steam check above).
-    changed = checks.evaluate(
-        plan.text, plan.local, plan.game_version, plan.checks.command
-    ).problems
-    if changed:
-        print("\n".join(f"  STOP: {problem}" for problem in changed))
-        return False
     with tempfile.TemporaryDirectory(
         prefix="baro-publish-", ignore_cleanup_errors=True
     ) as tmp:
@@ -971,6 +964,14 @@ def publish_one(
             gallery = screens.prepare(plan.gallery, Path(tmp) / "gallery")
         except (screens.PrepareError, OSError) as err:
             print(f"  STOP: {err}")
+            return False
+        # Planning may be long past (an earlier mod's upload, the Steam check, the images),
+        # so this is the last thing before the uploader copies the package.
+        changed = checks.evaluate(
+            plan.text, plan.local, plan.game_version, plan.checks.command
+        ).problems
+        if changed:
+            print("\n".join(f"  STOP: {problem}" for problem in changed))
             return False
         job_path = Path(tmp) / "job.json"
         job_path.write_text(
