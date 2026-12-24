@@ -235,6 +235,10 @@ def test_a_record_without_a_script_says_so(desk: Desk) -> None:
         ("Not included: U1",),
         ("Not included, never run in game: U1",),
         ("Not included: U1", "Not included, never run in game: U1"),
+        (
+            "Not included: unknown (no test script given)",
+            "Not included, maybe never run in game: U1",
+        ),
         (),
     ],
 )
@@ -694,3 +698,39 @@ def test_checks_runs_in_isolated_mode_and_prints_non_ascii(tmp_path: Path) -> No
     name = "14 潜水服 - in-game checks 1.0.0.md"
     assert name in result.stdout.decode("utf-8")
     assert "- [ ] U0: 開始" in (desk.text / "14 潜水服" / name).read_text("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("text", "maybe"),
+    [
+        ("None of these rows has been run in game.", True),
+        ("This has not been called from Lua in game.", True),
+        ("Run once. No other row is confirmed.", True),
+        ("It hasn't been run.", True),
+        ("It has **not** been\n  > run in game.", True),
+        ("Not yet run.", True),
+        ("Untested in multiplayer.", True),
+        ("Every row was run in game.", False),
+        ("The Lua does not run on a client.", False),
+    ],
+)
+def test_the_wordings_of_a_section_never_run(
+    tmp_path: Path, text: str, maybe: bool
+) -> None:
+    path = tmp_path / "T.md"
+    path.write_text(
+        f"# Script\nMost of it was not run in game.\n\n## A\n{text}\n\n### More\n```\n# not a heading\n```\n"
+        "| # | Do |\n|---|---|\n| A1 | Look |\n\n## B\n| # | Do |\n|---|---|\n| B1 | Go |\n",
+        encoding="utf-8",
+    )
+    ids = checks.left_out(checks.read_script(path), [])
+    assert ids == (["A1", "B1"], [], ["A1"] if maybe else [])
+
+
+def test_an_id_used_twice_in_the_script_stays_listed(tmp_path: Path) -> None:
+    path = tmp_path / "T.md"
+    path.write_text(
+        "| # | Do |\n|---|---|\n| F6 | Look |\n| F6 | Go |\n", encoding="utf-8"
+    )
+    ids = checks.left_out(checks.read_script(path), [checks.Check("F6", "Look")])
+    assert ids[0] == ["F6"]

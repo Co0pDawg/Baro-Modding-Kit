@@ -70,6 +70,19 @@ _NOT_RUN_TEXT = re.compile(
     r"(?<!does )(?<!do )(?<!did )(?<!will )\bnot run\b|\bnot been run\b|\bnever run\b",
     re.IGNORECASE,
 )
+# The same for the text of a section, read widely: naming a check too many costs a glance, and missing
+# one hides it. Markdown signs and line breaks are taken out first (_plain).
+_DONE = r"(?:run|called|tested|tried|checked|played|confirmed|verified)"
+_SECTION_NOT_RUN = re.compile(
+    _NOT_RUN_TEXT.pattern
+    + rf"|(?:\bnot|\bnever|n't) (?:yet )?been {_DONE}\b|\bnot yet {_DONE}\b|\byet to be {_DONE}\b"
+    rf"|\bnot (?:tested|played|confirmed|verified)\b|\buntested\b"
+    r"|\bno (?:other )?(?:row|check)s? (?:is|are|was|were|has been|have been) confirmed\b",
+    re.IGNORECASE,
+)
+_NONE_RUN = re.compile(
+    r"\bnone of [^.]{0,60}\b(?:run|tested|confirmed)\b", re.IGNORECASE
+)
 NO_IDENTS = "none"
 NO_SCRIPT = "unknown (no test script given)"
 FORMS = (
@@ -140,8 +153,10 @@ class Verdict:
         rest = [i for i in self.record.left_out if i not in never and i not in maybe]
         return [
             f"not included, never run in game: {len(never)} ({_listed(never)})",
-            f"not included, maybe never run in game (their section says so): {len(maybe)} "
-            f"({_listed(id_ranges(maybe))})",
+            (
+                f"not included, maybe never run in game (their section says so): {len(maybe)} "
+                f"({_listed(id_ranges(maybe))})"
+            ),
             f"not included, others: {len(rest)} ({_listed(id_ranges(rest))})",
         ]
 
@@ -476,6 +491,16 @@ class ScriptRow:
         return f"{row['area']} - {row['do']}"
 
 
+def _plain(lines: list[str]) -> str:
+    """Return a section's text on one line, without the Markdown signs that can split a phrase."""
+    text = " ".join(line.lstrip(" >\t") for line in lines)
+    return " ".join(re.sub(r"[*_`]", "", text).replace("\u2019", "'").split())
+
+
+def _says_not_run(section: str) -> bool:
+    return bool(_SECTION_NOT_RUN.search(section) or _NONE_RUN.search(section))
+
+
 def read_script(path: Path) -> list[ScriptRow]:
     """Read every row of a test script's tables that have a `#` column.
 
@@ -487,13 +512,19 @@ def read_script(path: Path) -> list[ScriptRow]:
         raise layout.LayoutError(f"cannot read {path}: {err}") from err
     rows: list[ScriptRow] = []
     header: list[str] = []
-    intro: list[str] = []
+    # The text so far under each open heading, by level: a subsection keeps what its section said, but
+    # not what the document's title or opening says, which is about all of it.
+    intro: list[tuple[int, list[str]]] = [(0, [])]
+    fenced = False
     for number, line in enumerate(lines, start=1):
         if not line.lstrip().startswith("|"):
             header = []
-            if _HEADING.match(line):
-                intro = []
-            intro.append(line)
+            if line.lstrip().startswith("```"):
+                fenced = not fenced
+            elif not fenced and _HEADING.match(line):
+                level = len(line) - len(line.lstrip("#"))
+                intro = [part for part in intro if part[0] < level] + [(level, [])]
+            intro[-1][1].append(line)
             continue
         cells = _cells(line)
         if not header:
@@ -502,7 +533,15 @@ def read_script(path: Path) -> list[ScriptRow]:
             # An id that a list of ids cannot hold is still named, never dropped.
             ident = "".join(cells[header.index("#") : header.index("#") + 1])
             ident = " ".join(ident.replace(",", ";").split()) or f"line {number}"
-            rows.append(ScriptRow(ident, number, header, cells, " ".join(intro)))
+            said = _plain(
+                [
+                    text
+                    for level, part in intro
+                    if level > 1 or len(intro) == 1
+                    for text in part
+                ]
+            )
+            rows.append(ScriptRow(ident, number, header, cells, said))
     if not rows:
         raise layout.LayoutError(f"{path} has no table row with a '#' column")
     return rows
@@ -539,10 +578,12 @@ def left_out(
     """Return the script's checks that were not chosen, those of them that say they were never run,
     and the others whose section says it of some or all of its checks."""
     have = {check.ident for check in chosen}
-    rest = [row for row in script if row.ident not in have]
+    # An id the script uses twice stays listed: one --row cannot stand for both.
+    twice = {i for i, n in Counter(row.ident for row in script).items() if n > 1}
+    rest = [row for row in script if row.ident not in have or row.ident in twice]
     never = [row for row in rest if _NOT_RUN_TEXT.search(" | ".join(row.cells))]
     said = {row.ident for row in never}
-    maybe = [r for r in rest if r.ident not in said and _NOT_RUN_TEXT.search(r.intro)]
+    maybe = [r for r in rest if r.ident not in said and _says_not_run(r.intro)]
     return (
         list(dict.fromkeys(row.ident for row in rest)),
         list(dict.fromkeys(row.ident for row in never)),
