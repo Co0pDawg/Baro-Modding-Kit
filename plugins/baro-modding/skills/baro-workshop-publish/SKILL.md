@@ -51,7 +51,7 @@ Steam must be running and logged in as an account that owns Barotrauma. The uplo
 
 `publish.py` stops a mod, in the dry run and with `--yes`, until a record shows that its in-game checks were run on exactly the package it would upload. There is no option to skip this.
 
-1. Put the finished package in LocalMods, then make the record. Rows come from `--row`, or by id from the tables of a test script that have `#`, `Area` and `Do` columns:
+1. Put the finished package in LocalMods, then make the record. Rows come from `--row`, or by id from the tables of a test script that have a `#` column (the `Area` and `Do` cells, or every cell after the id in a table without them). When the mod has a test script, always pass it, so the record can say what was left out:
    ```
    python -I scripts/checks.py new 14 --row "F6: Hold a two-handed item in each hand mode"
    python -I scripts/checks.py new 14 --testing <repo>/TESTING.md --ids F6,U0
@@ -65,10 +65,12 @@ Steam must be running and logged in as an account that owns Barotrauma. The uplo
    ```
 3. `python -I scripts/checks.py status 14` says whether the record is enough and lists each open row.
 
-**An agent may create the record, but must never mark a row**, not even for a check it believes passes: the marks say what a person saw in the game. No command marks rows either. Show the person the skipped rows and their reasons, which the plan prints, before they decide on `--yes`.
+The record also holds a `Checks:` line with every id chosen and, from the test script, `Not included:` with every id left out and `Not included, never run in game:` with those whose row says it was not run ("not run", "not been run", "never run"). `Not included, maybe never run in game:` has the rows whose section says that in the text above the table, which may cover only some of them. Without a script it says `Not included: unknown (no test script given)`. `new`, `status` and the plan print these, the never-run ones first. They inform and don't stop the mod: the person decides.
 
-- The mod stops when there is no record for the filelist's `modversion`, the record cannot be read or holds a line that is not a row, heading, `>` note, `Package:` or `Game:` line, it has no rows, a row is not run or failed, a skip has no reason, or no row passed.
-- It also stops when any uploaded file changed after the record was made (`Package:` is a hash over them). The checks then need a new record: `checks.py new` with `--force`, since it otherwise keeps a record that has marked rows. Only `name`, `modversion`, `gameversion`, `steamworkshopid`, `expectedhash` and `installtime` on the root of `filelist.xml` may change, because publishing rewrites them; a failed first upload is retried on the same record.
+**An agent may create the record, but must never mark a row**, not even for a check it believes passes: the marks say what a person saw in the game. No command marks rows either. **An agent must also never remove, reword or comment out a row, or edit the `Checks:` and `Not included` lines.** Before the person tests, and again before they decide on `--yes`, show them which checks you left out, the never-run ones first, and ask whether any should be added. Show them the skipped rows and their reasons too.
+
+- The mod stops when there is no record for the filelist's `modversion`, the record cannot be read or holds a line that is not a row, a heading, a `>` note or one of the lines `new` wrote, a row is hidden in a note or heading, the rows are not exactly those on the `Checks:` line, a row is not run or failed, a skip has no reason after its last ` | `, or no row passed.
+- It also stops when any uploaded file changed after the record was made (`Package:` is a hash over them). Then run the checks again on a new record: `checks.py new 14 --again --force` writes the same checks, all not run, and keeps the `Not included` lines. If the test script changed too, use `--testing` and `--ids` again, so those lines are current. Without `--force`, `new` keeps a record that has marked rows. Only `name`, `modversion`, `gameversion`, `steamworkshopid`, `expectedhash` and `installtime` on the root of `filelist.xml` may change, because publishing rewrites them; a failed first upload is retried on the same record.
 - A record made on another game version (`Game:`) is a warning.
 - When several LocalMods packages match, pass the same `--mod-dir` to `checks.py` as to `publish.py`.
 - `--only-check-steam` needs no record.
@@ -78,6 +80,7 @@ Steam must be running and logged in as an account that owns Barotrauma. The uplo
 
 ```
 python -I scripts/checks.py new 14 --row "F6: ..."  record the checks to run on the package now in LocalMods
+python -I scripts/checks.py new 14 --again --force  the same checks again, all not run, after the package changed
 python -I scripts/checks.py status 14              whether the record allows a publish, and each open check
 python -I scripts/publish.py 10 14 16 06d          dry run: one plan per mod, every problem listed
 python -I scripts/publish.py 14 --yes              upload the mods whose plan has no problem

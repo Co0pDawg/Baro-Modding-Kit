@@ -3,12 +3,17 @@
   checks.py new SEL --row "F6: Hold a two-handed item" [--row ...]
                     [--testing TESTING.md --ids F6,U0] [--force]
                              Write the record for the package now in LocalMods, every check not run.
+  checks.py new SEL --again [--force]
+                             The same checks once more, all not run, for a package that changed.
   checks.py status SEL       Say whether the record lets publish.py upload, and list each open check.
 
 SEL is a selector as in publish.py. --mod-dir LOCALMODS_FOLDER names the package when several match.
 The record is `<prefix> - in-game checks <version>.md` in the mod's text folder. It holds the
-package's hash, so any later change to an uploaded file asks for a new record. --testing takes the
-check's area and "Do" text from the Markdown tables of a test script.
+package's hash, so any later change to an uploaded file asks for a new record, and the ids of its
+checks, so a row cannot go missing. --testing takes checks from a test script's Markdown tables that
+have a `#` column: the "Area" and "Do" cells, or every cell after the id in a table without them. The
+record then also lists the script's checks that were left out: which of those say they were never run
+in game, and which stand under a text that says so for some or all of its section.
 A person marks the rows in the file: no command here marks one as passed or skipped. `new` refuses to
 replace a record that has a marked row unless --force is given.
 
@@ -26,7 +31,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 _SCRIPTS = str(Path(__file__).resolve().parent)
@@ -46,9 +51,32 @@ REWRITTEN = (
 
 _PACKAGE = re.compile(r"^Package: sha256:(?P<hash>[0-9a-f]{64})$")
 _GAME = re.compile(rf"^Game: (?P<version>{layout.VERSION})$")
-_ROW = re.compile(r"^- \[(?P<mark>[^\]]*)\] (?P<ident>[^\s:|]+): (?P<text>\S.*)$")
-_IDENT = re.compile(r"[^\s:|]+")
+_CHECKS = re.compile(r"^Checks: (?P<idents>\S.*)$")
+_LEFT_OUT = re.compile(r"^Not included: (?P<idents>\S.*)$")
+_NEVER_RUN = re.compile(r"^Not included, never run in game: (?P<idents>\S.*)$")
+_MAYBE_RUN = re.compile(r"^Not included, maybe never run in game: (?P<idents>\S.*)$")
+_ROW = re.compile(r"^- \[(?P<mark>[^\]]*)\] (?P<ident>[^\s:|,]+): (?P<text>\S.*)$")
+_HEADING = re.compile(r"^#{1,6}(?:\s|$)")
+# A check in any list style, to find one that was commented out.
+_LIKE_ROW = re.compile(r"^(?:[-*+]\s*)?\[[^\]]*\]\s*[^\s:|,]+\s*:")
+_NOTE_SIGNS = re.compile(r"^[>#\s]+")
+_IDENT = re.compile(r"[^\s:|,]+")
 _CELL_END = re.compile(r"(?<!\\)\|")
+_RULE_CELL = re.compile(r":?-+:?")
+_NUMBERED = re.compile(r"(?P<part>.*?)(?P<number>0|[1-9]\d*)")
+# How a test script says a check was not run in the game: "Not run in game", "Not run.", "(not run)",
+# "has not been run". "does not run" is about something else.
+_NOT_RUN_TEXT = re.compile(
+    r"(?<!does )(?<!do )(?<!did )(?<!will )\bnot run\b|\bnot been run\b|\bnever run\b",
+    re.IGNORECASE,
+)
+NO_IDENTS = "none"
+NO_SCRIPT = "unknown (no test script given)"
+FORMS = (
+    "a check is '- [ ] ID: text' (not run), '- [x] ID: text' (passed), '- [fail] ID: text' or "
+    "'- [skip] ID: text | reason'; other lines are headings (#), notes (>), Package:, Game:, "
+    "Checks: and Not included:"
+)
 
 
 @dataclass(frozen=True)
@@ -63,11 +91,19 @@ class Check:
 
 @dataclass(frozen=True)
 class Record:
-    """A record file: the package hash and game version it was made for, and its rows."""
+    """A record file: the package hash and game version it was made for, and its rows.
+
+    left_out holds the test script's checks that are not rows here, or None when no script was
+    given; never_run holds those of them that say they were never run in game, and maybe_run those
+    whose section says it of some or all of its checks.
+    """
 
     package: str
     game: str
     rows: list[Check]
+    left_out: list[str] | None = None
+    never_run: list[str] = field(default_factory=list)
+    maybe_run: list[str] = field(default_factory=list)
 
     def marked(self, mark: str) -> list[Check]:
         """Return the rows carrying `mark`."""
@@ -85,7 +121,7 @@ class Verdict:
     warnings: list[str] = field(default_factory=list)
 
     def summary(self) -> list[str]:
-        """Return the counts and every skipped row, as printable lines."""
+        """Return the counts, every skipped row and the checks left out, as printable lines."""
         if self.record is None:
             return ["checks: no usable record"]
         skipped = self.record.marked(SKIPPED)
@@ -93,6 +129,20 @@ class Verdict:
         return [
             f"checks: {passed} passed, {len(skipped)} skipped",
             *(f"    skipped {r.ident}: {r.text} | {r.reason}" for r in skipped),
+            *self.left_out(),
+        ]
+
+    def left_out(self) -> list[str]:
+        """Return the checks the record leaves out, those never run in game first and in full."""
+        if self.record is None or self.record.left_out is None:
+            return [f"not included: {NO_SCRIPT}"]
+        never, maybe = self.record.never_run, self.record.maybe_run
+        rest = [i for i in self.record.left_out if i not in never and i not in maybe]
+        return [
+            f"not included, never run in game: {len(never)} ({_listed(never)})",
+            f"not included, maybe never run in game (their section says so): {len(maybe)} "
+            f"({_listed(id_ranges(maybe))})",
+            f"not included, others: {len(rest)} ({_listed(id_ranges(rest))})",
         ]
 
 
@@ -150,6 +200,34 @@ def record_name(prefix: str, version: str) -> str:
     return name
 
 
+def _listed(idents: list[str]) -> str:
+    return ", ".join(idents) or NO_IDENTS
+
+
+def _split(listed: str) -> list[str]:
+    if listed == NO_IDENTS:
+        return []
+    return [ident.strip() for ident in listed.split(",")]
+
+
+def id_ranges(idents: list[str]) -> list[str]:
+    """Shorten runs of three or more ids that count up by one: U1, U2, U3, U7b -> U1-U3, U7b."""
+    runs: list[list[str]] = []
+    last: tuple[str, int] | None = None
+    for ident in idents:
+        m = _NUMBERED.fullmatch(ident)
+        this = (m.group("part"), int(m.group("number"))) if m is not None else None
+        if last is not None and this == (last[0], last[1] + 1):
+            runs[-1].append(ident)
+        else:
+            runs.append([ident])
+        last = this
+    out: list[str] = []
+    for run in runs:
+        out += [f"{run[0]}-{run[-1]}"] if len(run) > 2 else run
+    return out
+
+
 def format_record(title: str, record: Record) -> str:
     """Return the text of a new record: every row is written as not run, whatever its mark."""
     lines = [
@@ -159,59 +237,114 @@ def format_record(title: str, record: Record) -> str:
         '> [skip] with the reason at the end of the row after " | ".',
         "> publish.py uploads only when no row is open or failed, at least one passed, and the",
         "> package has not changed since this file was made. Start your own notes with >.",
+        "> Never remove or reword a row, or edit the lines below by hand: checks.py writes them.",
         "",
         f"Package: sha256:{record.package}",
         f"Game: {record.game}",
-        "",
+        f"Checks: {_listed([row.ident for row in record.rows])}",
     ]
+    if record.left_out is None:
+        lines.append(f"Not included: {NO_SCRIPT}")
+    else:
+        lines += [
+            f"Not included, never run in game: {_listed(record.never_run)}",
+            f"Not included, maybe never run in game: {_listed(record.maybe_run)}",
+            f"Not included: {_listed(record.left_out)}",
+        ]
+    lines.append("")
     lines += [f"- [{NOT_RUN}] {row.ident}: {row.text}" for row in record.rows]
     return "\n".join(lines) + "\n"
+
+
+def _parse_row(row: re.Match[str]) -> Check:
+    mark, text, reason = row.group("mark"), row.group("text"), ""
+    if mark == "X":
+        mark = PASSED
+    if mark == SKIPPED and " | " in text:
+        text, _, reason = (part.strip() for part in text.rpartition(" | "))
+    return Check(row.group("ident"), text, mark, reason)
+
+
+def _row_differences(listed: list[str], rows: list[Check]) -> list[str]:
+    """Say where the rows are not exactly the checks the record was made with."""
+    here = [row.ident for row in rows]
+    found = {
+        "missing": [i for i in dict.fromkeys(listed) if i not in here],
+        "extra": [i for i in dict.fromkeys(here) if i not in listed],
+        "repeated": [i for i, n in Counter(here).items() if n > 1],
+    }
+    return [
+        f"the rows are not those of its Checks: line ({what}: {', '.join(idents)})"
+        for what, idents in found.items()
+        if idents
+    ]
 
 
 def read_record(path: Path) -> Record:
     """Read a record file.
 
-    Every line must be blank, a heading, a `>` note, the Package or Game line, or a row, so a
-    mistyped row is an error and never a check that silently went missing.
-    Raises layout.LayoutError when the file cannot be read or a line is none of these.
+    Every line must be blank, a heading, a `>` note, one of the lines `new` writes, or a row, and
+    the rows must be exactly those on the Checks line. A mistyped, commented-out or deleted row is
+    an error and never a check that silently went missing.
+    Raises layout.LayoutError when the file cannot be read or breaks one of these rules.
     """
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except (OSError, ValueError) as err:
         raise layout.LayoutError(f"cannot read {path}: {err}") from err
-    packages: list[str] = []
-    games: list[str] = []
+    single = {
+        "Package: sha256:<hex>": _PACKAGE,
+        "Game: <version>": _GAME,
+        "Checks: <ids>": _CHECKS,
+        "Not included: <ids>": _LEFT_OUT,
+        "Not included, never run in game: <ids>": _NEVER_RUN,
+        "Not included, maybe never run in game: <ids>": _MAYBE_RUN,
+    }
+    values: dict[str, list[str]] = {form: [] for form in single}
     rows: list[Check] = []
     wrong: list[str] = []
     for number, line in enumerate((raw.rstrip() for raw in lines), start=1):
-        if not line or line.startswith(("# ", ">")):
+        if not line:
             continue
-        if package := _PACKAGE.match(line):
-            packages.append(package.group("hash"))
-        elif game := _GAME.match(line):
-            games.append(game.group("version"))
+        if line.startswith(">") or _HEADING.match(line):
+            if _LIKE_ROW.match(_NOTE_SIGNS.sub("", line)):
+                wrong.append(f"line {number} hides a check as a note: {line[:60]!r}")
         elif row := _ROW.match(line):
-            mark, text, reason = row.group("mark"), row.group("text"), ""
-            if mark not in MARKS:
-                wrong.append(f"line {number} has the unknown mark [{mark}]")
-            if mark == SKIPPED:
-                text, _, reason = (part.strip() for part in text.partition("|"))
-            rows.append(Check(row.group("ident"), text, mark, reason))
+            check = _parse_row(row)
+            if check.mark not in MARKS:
+                wrong.append(f"line {number} has the unknown mark [{check.mark}]")
+            rows.append(check)
         else:
-            wrong.append(f"line {number} is not a check row: {line[:60]!r}")
-    if len(packages) != 1:
-        wrong.append("it needs exactly one 'Package: sha256:<hex>' line")
-    if len(games) != 1:
-        wrong.append("it needs exactly one 'Game: <version>' line")
+            for form, pattern in single.items():
+                if m := pattern.match(line):
+                    values[form].append(m.group(1))
+                    break
+            else:
+                wrong.append(f"line {number} is not a check: {line[:60]!r}")
+    if wrong:
+        wrong.append(FORMS)
+    package, game, listed, left, never, maybe = values.values()
+    if left == [NO_SCRIPT] and not never and not maybe:
+        never, maybe = [NO_IDENTS], [NO_IDENTS]
+    wrong += [
+        f"it needs exactly one '{form}' line"
+        for form, found in zip(single, (package, game, listed, left, never, maybe))
+        if len(found) != 1
+    ]
+    if len(listed) == 1:
+        wrong += _row_differences(_split(listed[0]), rows)
     if wrong:
         raise layout.LayoutError(f"{path.name} is malformed: {'; '.join(wrong)}")
-    return Record(package=packages[0], game=games[0], rows=rows)
+    left_out = None if left == [NO_SCRIPT] else _split(left[0])
+    return Record(
+        package[0], game[0], rows, left_out, _split(never[0]), _split(maybe[0])
+    )
 
 
 def new_command(selector: str, mod_dir: Path | None = None) -> str:
-    """Return the command that makes a record for this package, for messages."""
+    """Return the start of the command that makes a record for this package, for messages."""
     where = f' --mod-dir "{mod_dir}"' if mod_dir is not None else ""
-    return f'checks.py new "{selector}"{where} --row "ID: what to do"'
+    return f'checks.py new "{selector}"{where}'
 
 
 def evaluate(
@@ -219,7 +352,7 @@ def evaluate(
 ) -> Verdict:
     """Judge a package by its record; anything that cannot be read is a problem, never a pass.
 
-    `command` is the command that makes a new record, named in the problems it solves.
+    `command` is new_command's text, for the problems a new record solves.
     """
     verdict = Verdict(command)
     fits = [
@@ -240,7 +373,9 @@ def evaluate(
             )
         else:
             why = f"no record of in-game checks for {local.version}"
-        verdict.problems.append(f"{why} (make one with {command})")
+        verdict.problems.append(
+            f'{why} (make one with {command} --row "ID: what to do", or --testing and --ids)'
+        )
         return verdict
     verdict.path = fits[0]
     name = verdict.path.name
@@ -260,10 +395,11 @@ def evaluate(
     stop(record.marked(NOT_RUN), "in-game checks not run")
     stop(record.marked(FAILED), "in-game checks failed")
     unexplained = [r for r in record.marked(SKIPPED) if not re.search(r"\w", r.reason)]
-    stop(unexplained, "in-game checks skipped without a reason after ' | '")
-    if not record.rows:
-        verdict.problems.append(f"{name} lists no checks")
-    elif not record.marked(PASSED):
+    stop(
+        unexplained,
+        "in-game checks skipped without a reason, written '- [skip] ID: text | reason'",
+    )
+    if not record.marked(PASSED):
         verdict.problems.append(f"no in-game check passed ({name})")
     try:
         package = package_hash(local.folder)
@@ -273,7 +409,8 @@ def evaluate(
         if package != record.package:
             verdict.problems.append(
                 f"the package changed after {name} was made (sha256 {record.package[:12]} then, "
-                f"{package[:12]} now): test it again on a new record ({command} --force)"
+                f"{package[:12]} now): test it again on a new record of the same checks "
+                f"({command} --again --force)"
             )
     if record.game != game_version:
         verdict.warnings.append(
@@ -288,7 +425,9 @@ def evaluate(
 def _new_check(ident: str, text: str) -> Check:
     """Return an open check on one line and without "|", the sign that starts a skip's reason."""
     if not _IDENT.fullmatch(ident):
-        raise layout.LayoutError(f"check id {ident!r} may not hold spaces, ':' or '|'")
+        raise layout.LayoutError(
+            f"check id {ident!r} may not hold spaces, ',', ':' or '|'"
+        )
     text = " ".join(text.replace("|", "/").split())
     if not text:
         raise layout.LayoutError(f"check {ident} has no text")
@@ -310,45 +449,105 @@ def _cells(line: str) -> list[str]:
     return [cell.strip().replace("\\|", "|") for cell in cells]
 
 
-def testing_rows(path: Path, idents: list[str]) -> list[Check]:
-    """Take the named checks from a test script's tables that have `#`, `Area` and `Do` columns.
+@dataclass(frozen=True)
+class ScriptRow:
+    """One table row of a test script, by its `#` cell, with the text of its section before it."""
 
-    Raises layout.LayoutError when the file cannot be read, or a check is not there, is there more
-    than once, or sits in a row whose cells do not match its table's columns.
+    ident: str
+    line: int
+    header: list[str]
+    cells: list[str]
+    intro: str = ""
+
+    def text(self) -> str:
+        """Return what to do: the Area and Do cells, or all cells after the id without those.
+
+        Raises ValueError when an Area/Do row does not have one cell per column.
+        """
+        if not {"area", "do"} <= set(self.header):
+            after = self.cells[self.header.index("#") + 1 :]
+            return " - ".join(cell for cell in after if cell)
+        if len(self.cells) != len(self.header):
+            raise ValueError(
+                f"it has {len(self.cells)} cells for {len(self.header)} columns "
+                "(an unescaped '|' in its text?)"
+            )
+        row = dict(zip(self.header, self.cells))
+        return f"{row['area']} - {row['do']}"
+
+
+def read_script(path: Path) -> list[ScriptRow]:
+    """Read every row of a test script's tables that have a `#` column.
+
+    Raises layout.LayoutError when the file cannot be read or has no such row.
     """
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
     except (OSError, ValueError) as err:
         raise layout.LayoutError(f"cannot read {path}: {err}") from err
-    found: dict[str, list[tuple[int, dict[str, str] | None]]] = {}
+    rows: list[ScriptRow] = []
     header: list[str] = []
+    intro: list[str] = []
     for number, line in enumerate(lines, start=1):
         if not line.lstrip().startswith("|"):
             header = []
+            if _HEADING.match(line):
+                intro = []
+            intro.append(line)
             continue
         cells = _cells(line)
         if not header:
             header = [cell.casefold() for cell in cells]
-        elif {"#", "area", "do"} <= set(header) and len(cells) > header.index("#"):
-            row = dict(zip(header, cells)) if len(cells) == len(header) else None
-            found.setdefault(cells[header.index("#")], []).append((number, row))
-    rows: list[Check] = []
-    for ident in idents:
-        hits = found.get(ident, [])
-        if not hits:
-            raise layout.LayoutError(f"{path} has no check {ident}")
-        if len(hits) > 1:
-            where = ", ".join(str(number) for number, _ in hits)
-            raise layout.LayoutError(
-                f"{path} has several checks {ident}: lines {where}"
-            )
-        number, row = hits[0]
-        if row is None:
-            raise layout.LayoutError(
-                f"{path} line {number}: check {ident} does not have one cell per column"
-            )
-        rows.append(_new_check(ident, f"{row['area']} - {row['do']}"))
+        elif "#" in header and not all(_RULE_CELL.fullmatch(cell) for cell in cells):
+            # An id that a list of ids cannot hold is still named, never dropped.
+            ident = "".join(cells[header.index("#") : header.index("#") + 1])
+            ident = " ".join(ident.replace(",", ";").split()) or f"line {number}"
+            rows.append(ScriptRow(ident, number, header, cells, " ".join(intro)))
+    if not rows:
+        raise layout.LayoutError(f"{path} has no table row with a '#' column")
     return rows
+
+
+def testing_rows(script: list[ScriptRow], idents: list[str]) -> list[Check]:
+    """Take the named checks from a test script.
+
+    Raises layout.LayoutError when a check is not there, is there more than once, or cannot be read.
+    """
+    checks: list[Check] = []
+    for ident in idents:
+        hits = [row for row in script if row.ident == ident]
+        if not hits:
+            raise layout.LayoutError(f"the test script has no check {ident}")
+        if len(hits) > 1:
+            where = ", ".join(str(row.line) for row in hits)
+            raise layout.LayoutError(
+                f"the test script has several checks {ident}: lines {where}"
+            )
+        try:
+            checks.append(_new_check(ident, hits[0].text()))
+        except (ValueError, layout.LayoutError) as err:
+            raise layout.LayoutError(
+                f"cannot read check {ident} on line {hits[0].line} of the test script: {err}; "
+                f'give it as --row "{ident}: what to do"'
+            ) from err
+    return checks
+
+
+def left_out(
+    script: list[ScriptRow], chosen: list[Check]
+) -> tuple[list[str], list[str], list[str]]:
+    """Return the script's checks that were not chosen, those of them that say they were never run,
+    and the others whose section says it of some or all of its checks."""
+    have = {check.ident for check in chosen}
+    rest = [row for row in script if row.ident not in have]
+    never = [row for row in rest if _NOT_RUN_TEXT.search(" | ".join(row.cells))]
+    said = {row.ident for row in never}
+    maybe = [r for r in rest if r.ident not in said and _NOT_RUN_TEXT.search(r.intro)]
+    return (
+        list(dict.fromkeys(row.ident for row in rest)),
+        list(dict.fromkeys(row.ident for row in never)),
+        list(dict.fromkeys(row.ident for row in maybe)),
+    )
 
 
 # Command line
@@ -390,9 +589,10 @@ def _new(
     mod: layout.ModText,
     local: layout.LocalMod,
     game_version: str,
-    rows: list[Check],
+    chosen: Record | None,
     force: bool,
 ) -> int:
+    """Write the record. `chosen` holds the checks and those left out; None takes the old ones."""
     path = mod.folder / record_name(mod.prefix, local.version)
     if not force and _keeps_marks(path):
         print(
@@ -400,12 +600,19 @@ def _new(
             file=sys.stderr,
         )
         return 1
-    record = Record(package_hash(local.folder), game_version, rows)
+    if chosen is None:
+        old = read_record(path)
+        again = [_new_check(row.ident, row.text) for row in old.rows]
+        chosen = replace(old, rows=again)
+    record = replace(chosen, package=package_hash(local.folder), game=game_version)
     text = format_record(f"{mod.prefix} {local.version}", record)
     path.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote {path}")
     print(f"  package: {local.folder} (sha256 {record.package[:12]})")
-    print(f"  {len(rows)} checks, none run: a person marks each one in that file")
+    print(
+        f"  {len(record.rows)} checks, none run: a person marks each one in that file"
+    )
+    print("\n".join(f"  {line}" for line in Verdict("", record=record).left_out()))
     return 0
 
 
@@ -424,6 +631,28 @@ def _status(verdict: Verdict, prefix: str) -> int:
     lines += [f"STOP: {p}" for p in verdict.problems]
     print("\n".join(f"  {line}" for line in lines))
     return 1 if verdict.problems else 0
+
+
+def _chosen(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Record | None:
+    """Return the checks the options of `new` name, or None for --again."""
+    idents = [i.strip() for i in (args.ids or "").split(",") if i.strip()]
+    if args.again:
+        if idents or args.testing or args.row:
+            parser.error("--again takes its checks from the record: give no others")
+        return None
+    if idents and args.testing is None:
+        parser.error("--ids needs --testing")
+    script = read_script(args.testing) if args.testing is not None else None
+    rows = testing_rows(script or [], idents)
+    rows += [parse_new_row(text) for text in args.row]
+    if not rows:
+        parser.error("name the checks to run with --row, or --testing and --ids")
+    twice = [i for i, n in Counter(r.ident for r in rows).items() if n > 1]
+    if twice:
+        parser.error(f"check given more than once: {', '.join(twice)}")
+    if script is None:
+        return Record("", "", rows)
+    return Record("", "", rows, *left_out(script, rows))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -455,26 +684,22 @@ def main(argv: list[str] | None = None) -> int:
     new.add_argument("--testing", type=Path, help="test script to take --ids from")
     new.add_argument("--ids", help="checks to take from --testing, e.g. F6,U0")
     new.add_argument(
+        "--again",
+        action="store_true",
+        help="the checks of this version's record, all not run again",
+    )
+    new.add_argument(
         "--force", action="store_true", help="replace a record that has marked rows"
     )
     args = parser.parse_args(argv)
     try:
         if args.command == "new":
-            idents = [i.strip() for i in (args.ids or "").split(",") if i.strip()]
-            if bool(idents) != (args.testing is not None):
-                new.error("--testing and --ids go together")
-            rows = testing_rows(args.testing, idents) if args.testing else []
-            rows += [parse_new_row(text) for text in args.row]
-            if not rows:
-                new.error("name the checks to run with --row, or --testing and --ids")
-            twice = [i for i, n in Counter(r.ident for r in rows).items() if n > 1]
-            if twice:
-                new.error(f"check given more than once: {', '.join(twice)}")
+            chosen = _chosen(args, new)
         config = layout.load_config(args.config)
         game_version = layout.installed_game_version(Path(config["gameDir"]))
         mod, local = _select(config, args.selector, args.mod_dir)
         if args.command == "new":
-            return _new(mod, local, game_version, rows, args.force)
+            return _new(mod, local, game_version, chosen, args.force)
         command = new_command(args.selector, args.mod_dir)
         return _status(evaluate(mod, local, game_version, command), mod.prefix)
     except (layout.LayoutError, OSError, ValueError, RecursionError) as err:

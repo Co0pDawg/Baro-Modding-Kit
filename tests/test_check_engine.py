@@ -22,7 +22,23 @@ TEMPLATE = SKILLS / "baro-lua" / "templates" / "run_tests.lua"
 
 CORE = """
 namespace Barotrauma {
-    public class Entity { public ushort ID; protected float speed; }
+    public class Entity {
+        public ushort ID;
+        protected float speed;
+        private int secret;
+        internal int Hidden { get; private set; }
+        public int Half { get; private set; }
+        protected internal void Step() { secret++; }
+        private protected void Leap() { }
+        private void Hide(int a) { }
+        private void Hide(string a) { }
+        public void Mixed(int a) { }
+        private void Mixed(string a) { }
+        private event System.Action Changed;
+        private class Memo { }
+        internal class Note { }
+        void Use() { Changed?.Invoke(); }
+    }
     public class Registry<T> { public T Find(string name) => default(T); }
 }
 """
@@ -136,7 +152,7 @@ def game(tmp_path_factory: pytest.TempPathFactory) -> Path:
 @needs_cecil
 def test_every_kind_of_member_is_found(game: Path, tmp_path: Path) -> None:
     found = {
-        "Character\tIsDead": "field System.Boolean",
+        "Character\tIsDead": "public field System.Boolean",
         "Character\tCharacterList": "List`1<Barotrauma.Character>",
         "Character\tTeamID": "property Barotrauma.CharacterTeamType",
         "Character\tKill": "method System.Void (System.Int32 cause)",
@@ -146,7 +162,7 @@ def test_every_kind_of_member_is_found(game: Path, tmp_path: Path) -> None:
         "Character\tID": "field System.UInt16",  # its base is in another assembly
         "Character\tToString": "method System.String ()",  # behind a type forwarder
         "Crew\tFind": "method T (System.String name)",  # from a generic base
-        "Entity\tspeed": "field System.Single",
+        "Entity\tspeed": "protected field System.Single",
         "IDoctor\tName": "property System.String",  # from a parent interface
         "CharacterTeamType\tTeam2\t2": "= 2",
     }
@@ -161,6 +177,29 @@ def test_every_kind_of_member_is_found(game: Path, tmp_path: Path) -> None:
             f"Barotrauma.{kind} {member}" in text and shown in text
             for text in result.stdout.splitlines()
         ), line
+
+
+@needs_cecil
+def test_a_member_that_is_not_public_is_named_and_passes(
+    game: Path, tmp_path: Path
+) -> None:
+    hidden = {
+        "speed": "protected",
+        "secret": "private",
+        "Hidden": "internal",
+        "Step": "protected internal",
+        "Leap": "private protected",
+        "Hide": "private",
+        "Changed": "private",
+        "Memo": "private",
+        "Note": "internal",
+    }
+    names = [f"Barotrauma.Entity\t{name}" for name in ("ID", "Half", "Mixed", *hidden)]
+    result = _check(_members(tmp_path, *names), game)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [x for x in result.stdout.splitlines() if x.startswith("NOT PUBLIC")] == [
+        f"NOT PUBLIC Barotrauma.Entity {name}: {how}" for name, how in hidden.items()
+    ]
 
 
 @needs_cecil
@@ -277,6 +316,36 @@ def test_reference_lua_writes_the_engine_names(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.strip().endswith("passed, 0 failed")
     assert out.read_text(encoding="utf-8").splitlines() == TEMPLATE_NAMES
+    assert "engine members: 7 names; 0 clr_object stubs named no type" in result.stdout
+
+
+@needs_lua
+def test_stubs_without_a_type_are_counted_and_an_empty_list_is_not_written(
+    tmp_path: Path,
+) -> None:
+    text = TEMPLATE.read_text(encoding="utf-8")
+    partly = text.replace(' }, "Barotrauma.Character")', " })")
+    assert partly != text
+    script = tmp_path / "run_tests.lua"
+    shutil.copy2(TEMPLATE.with_name("example_mod.lua"), tmp_path)
+    out = tmp_path / "names.txt"
+
+    script.write_text(partly, encoding="utf-8")
+    result = _execute(LUA, script, "--engine-members", out)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "engine members: 5 names; 9 clr_object stubs named no type" in result.stdout
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 5
+
+    # No stub names a type: the list of the run before must not stay behind either.
+    plain = partly.replace(
+        ' engine_type("Barotrauma.', ' (function(_, t) return t end)("'
+    )
+    script.write_text(plain, encoding="utf-8")
+    result = _execute(LUA, script, "--engine-members", out)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "engine members: 0 names; 9 clr_object" in result.stdout
+    assert "nothing to write" in result.stdout
+    assert not out.exists()
 
 
 @needs_moonsharp

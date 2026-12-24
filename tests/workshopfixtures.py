@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import checks
@@ -91,12 +92,20 @@ class Desk:
         *rows: str,
         package: Path | None = None,
         game: str = GAME_VERSION,
+        listed: str | None = None,
+        left_out: tuple[str, ...] = ("Not included: unknown (no test script given)",),
     ) -> Path:
         """Write the checks record for the mod's package as a person marked it.
 
         `rows` are whole record lines; without any, one passed check. `package` names the
-        LocalMods folder when the mod's name does not pick one.
+        LocalMods folder when the mod's name does not pick one. `listed` is the Checks line's
+        ids (default: those of the rows), and `left_out` the Not included lines.
         """
+        rows = rows or ("- [x] A1: Load a round",)
+        if listed is None:
+            checked = [row for row in rows if not row.startswith((">", "#"))]
+            idents = re.findall(r"\]\s*([^\s:]+)", "\n".join(checked))
+            listed = ", ".join(dict.fromkeys(idents))
         mod = layout.resolve_selector(self.text, selector)
         mods = layout.local_mods(self.local)
         [local] = (
@@ -108,7 +117,9 @@ class Desk:
         lines = [
             f"Package: sha256:{checks.package_hash(local.folder)}",
             f"Game: {game}",
-            *(rows or ["- [x] A1: Load a round"]),
+            f"Checks: {listed}",
+            *left_out,
+            *rows,
         ]
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path

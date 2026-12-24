@@ -8,6 +8,9 @@ game's copy of Mono.Cecil. Every file is read into memory first: no game code ru
 It proves names and enum numbers only, not what a member does or how a collection reaches Lua. LuaCs's own
 API (Hook, Timer, Game) and DLC types are not in these files, so leave them out of the list.
 
+A member that is found but is private, protected or internal gets a NOT PUBLIC line and does not change the
+exit code: Lua reaches it only after LuaUserData makes it accessible.
+
 Exit code: 0 every name was found, 1 something is missing, 2 the check could not be done (no game folder or
 DLL, an empty or malformed members file, a name that may be in a file that is not there).
 .PARAMETER Members
@@ -20,7 +23,7 @@ The Barotrauma folder. Defaults to the BAROTRAUMA_DIR environment variable.
 Check DedicatedServer.dll instead of Barotrauma.dll.
 .EXAMPLE
 pwsh -NoProfile -File check_engine.ps1 -Members engine-members.txt -Verbose
-Also prints the C# type of each member it found.
+Also prints the visibility and C# type of each member it found.
 #>
 [CmdletBinding()]
 param(
@@ -106,6 +109,32 @@ function Get-TypeMember {
     [CmdletBinding()]
     param([Parameter(Mandatory)][object]$Type)
     $Type.Fields; $Type.Properties; $Type.Methods; $Type.Events; $Type.NestedTypes
+}
+
+# How C# declares the member; a property or event is as visible as its most visible accessor.
+function Get-MemberVisibility {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][object]$Member)
+    if ($Member -is [Mono.Cecil.TypeDefinition]) {
+        if ($Member.IsNestedPublic) { return "public" }
+        if ($Member.IsNestedFamilyOrAssembly) { return "protected internal" }
+        if ($Member.IsNestedFamily) { return "protected" }
+        if ($Member.IsNestedAssembly) { return "internal" }
+        if ($Member.IsNestedFamilyAndAssembly) { return "private protected" }
+        return "private"
+    }
+    $accessors = @(
+        if ($Member -is [Mono.Cecil.PropertyDefinition]) { $Member.GetMethod; $Member.SetMethod }
+        elseif ($Member -is [Mono.Cecil.EventDefinition]) { $Member.AddMethod }
+        else { $Member }
+    ) | Where-Object { $null -ne $_ }
+    if ($accessors.IsPublic -contains $true) { return "public" }
+    if ($accessors.IsFamilyOrAssembly -contains $true) { return "protected internal" }
+    if ($accessors.IsFamily -contains $true) { return "protected" }
+    if ($accessors.IsAssembly -contains $true) { return "internal" }
+    if ($accessors.IsFamilyAndAssembly -contains $true) { return "private protected" }
+    return "private"
 }
 
 function Format-GameMember {
@@ -226,7 +255,13 @@ try {
             else { Write-Verbose "$label = $actual" }
         }
         else {
-            foreach ($member in $found) { Write-Verbose "${label}: $(Format-GameMember -Member $member)" }
+            $visibility = @($found | ForEach-Object { Get-MemberVisibility -Member $_ })
+            for ($i = 0; $i -lt $found.Count; $i++) {
+                Write-Verbose "${label}: $($visibility[$i]) $(Format-GameMember -Member $found[$i])"
+            }
+            if ($visibility -notcontains "public") {
+                Write-Output "NOT PUBLIC ${label}: $(@($visibility | Select-Object -Unique) -join ', ')"
+            }
         }
     }
     Write-Output "$($claims.Count) names checked, $missing missing$(if ($unchecked) { ", $unchecked could not be checked" })"

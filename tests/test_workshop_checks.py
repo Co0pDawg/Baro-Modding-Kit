@@ -29,9 +29,11 @@ TESTING = """# In-game test script
 | F8 | Twice | One. | - |
 | F8 | Twice | Two. | - |
 
-| # | API | Where checked |
-|---|---|---|
-| UP1 | `Refresh` | source |
+| # | API | Do | Expect |
+|:--|:-:|---|---|
+| UP1 | `Refresh` | Check 6. | Not run. |
+| UP2 | `Spawn` | | It has | an extra cell. |
+| UP3 | `Scan` | Look. | Lua does not run here. |
 """
 
 
@@ -112,18 +114,30 @@ def test_a_record_in_done_does_not_count(desk: Desk) -> None:
     [
         (["- [x] U0: a", "- [ ] F6: b"], "in-game checks not run: F6"),
         (["- [x] U0: a", "- [fail] F6: b"], "in-game checks failed: F6"),
-        (["- [x] U0: a", "- [skip] F6: b"], "skipped without a reason"),
-        (["- [x] U0: a", "- [skip] F6: b |  "], "skipped without a reason"),
+        (
+            ["- [x] U0: a", "- [skip] F6: b"],
+            "without a reason, written '- [skip] ID: text | reason'",
+        ),
+        (
+            ["- [x] U0: a", "- [skip] F6: b |  "],
+            "without a reason, written '- [skip] ID: text | reason'",
+        ),
         (["- [skip] F6: b | no time"], "no in-game check passed"),
-        (["> no rows"], "lists no checks"),
-        (["- [x] U0: a", "- [X?] F6: b"], "line 4 has the unknown mark [X?]"),
-        (["- [x] U0: a", "- [] F6: b"], "line 4 has the unknown mark []"),
-        (["- [x] U0: a", "[ ] F6: b"], "line 4 is not a check row"),
-        (["- [x] U0: a", "* [ ] F6: b"], "line 4 is not a check row"),
-        (["- [x] U0: a", "  - [ ] F6: b"], "line 4 is not a check row"),
-        (["- [x] U0: a", "- [ ] F6 b"], "line 4 is not a check row"),
+        (["- [x] U0: a", "- [skip] F6: b|no gun"], "skipped without a reason"),
+        (["- [x] U0: a", "> - [ ] F6: b"], "line 6 hides a check as a note"),
+        (["- [x] U0: a", "# - [ ] F6: b"], "line 6 hides a check as a note"),
+        (["- [x] U0: a", "> > * [x] F6: b"], "line 6 hides a check as a note"),
+        (["- [x] U0: a", "- [x] U0: b"], "Checks: line (repeated: U0)"),
+        (["- [x] U0: a", "- [X?] F6: b"], "line 6 has the unknown mark [X?]"),
+        (["- [x] U0: a", "- [] F6: b"], "line 6 has the unknown mark []"),
+        (["- [x] U0: a", "[ ] F6: b"], "line 6 is not a check"),
+        (["- [x] U0: a", "* [ ] F6: b"], "line 6 is not a check"),
+        (["- [x] U0: a", "  - [ ] F6: b"], "line 6 is not a check"),
+        (["- [x] U0: a", "- [ ] F6 b"], "line 6 is not a check"),
         (["- [x] U0: a", "Game: 1.0"], "exactly one 'Game: <version>' line"),
         (["- [x] U0: a", f"Package: sha256:{'0' * 64}"], "exactly one 'Package:"),
+        (["- [x] U0: a", "Checks: U0"], "exactly one 'Checks: <ids>' line"),
+        (["- [x] U0: a", "Not included: none"], "exactly one 'Not included: <ids>'"),
     ],
 )
 def test_an_unfinished_or_malformed_record_stops(
@@ -134,7 +148,105 @@ def test_an_unfinished_or_malformed_record_stops(
     assert len(problems) == 1 and problem in problems[0], problems
 
 
-@pytest.mark.parametrize("missing", ["Package:", "Game:"])
+@pytest.mark.parametrize(
+    ("listed", "problem"),
+    [
+        ("U0, F6", "(missing: F6)"),
+        ("F7", "(missing: F7)"),
+        ("F7", "(extra: U0)"),
+        ("u0", "(extra: U0)"),
+    ],
+)
+def test_rows_that_are_not_the_chosen_checks_stop(
+    desk: Desk, listed: str, problem: str
+) -> None:
+    desk.record("14", "- [x] U0: a", listed=listed)
+    [found] = _plan(desk).problems
+    assert f"the rows are not those of its Checks: line {problem}" in found
+
+
+def test_a_malformed_record_names_the_allowed_forms(desk: Desk) -> None:
+    desk.record("14", "- [x] U0: a", "- [done] F6: b")
+    [problem] = _plan(desk).problems
+    for form in ("- [ ] ID", "- [x] ID", "- [fail] ID", "- [skip] ID: text | reason"):
+        assert form in problem
+    assert "notes (>)" in problem
+
+
+def test_what_a_person_may_write(desk: Desk) -> None:
+    desk.record(
+        "14",
+        "- [X] U0: a",
+        "- [skip] F6: hold a | b | no gun",
+        "### Second evening",
+        "> [x] is what I put for a pass",
+        ">",
+        "#",
+    )
+    plan = _plan(desk)
+    assert plan.ok, plan.problems
+    assert plan.checks is not None and plan.checks.record is not None
+    assert plan.checks.record.rows == [
+        checks.Check("U0", "a", "x"),
+        checks.Check("F6", "hold a | b", "skip", "no gun"),
+    ]
+
+
+def test_what_was_left_out_is_shown_and_does_not_stop(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    desk.record(
+        "14",
+        left_out=(
+            "Not included, never run in game: F6, U13",
+            "Not included, maybe never run in game: U7b, U8",
+            "Not included: U1, U2, U3, F6, U13, U7b, U8, U9, M1",
+        ),
+    )
+    shown = [
+        "  not included, never run in game: 2 (F6, U13)",
+        "  not included, maybe never run in game (their section says so): 2 (U7b, U8)",
+        "  not included, others: 5 (U1-U3, U9, M1)",
+    ]
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    calls: list[str] = []
+    monkeypatch.setattr(publish, "run_uploader", _uploader(calls))
+    assert _run(desk, "status", "14") == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = lines.index(shown[0])
+    assert lines[at : at + 3] == shown
+    assert publish.main(["14", "--yes", "--config", str(desk.config_path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    at = lines.index(shown[0])
+    assert lines[at : at + 3] == shown
+    assert at < lines.index("== publishing 14 Assigned Suits")
+    assert calls == ["check", "publish"]
+
+
+def test_a_record_without_a_script_says_so(desk: Desk) -> None:
+    desk.record("14")
+    lines = publish.format_plan(_plan(desk))
+    assert "  not included: unknown (no test script given)" in lines
+
+
+@pytest.mark.parametrize(
+    "left_out",
+    [
+        ("Not included: U1",),
+        ("Not included, never run in game: U1",),
+        ("Not included: U1", "Not included, never run in game: U1"),
+        (),
+    ],
+)
+def test_a_record_must_say_what_was_left_out(
+    desk: Desk, left_out: tuple[str, ...]
+) -> None:
+    desk.record("14", left_out=left_out)
+    [problem] = _plan(desk).problems
+    assert "it needs exactly one 'Not included" in problem
+
+
+@pytest.mark.parametrize("missing", ["Package:", "Game:", "Checks:"])
 def test_a_record_without_its_header_lines_stops(desk: Desk, missing: str) -> None:
     record = desk.record("14")
     lines = record.read_text(encoding="utf-8").splitlines()
@@ -187,7 +299,13 @@ def test_a_changed_package_stops_and_names_the_way_out(desk: Desk) -> None:
     (_package(desk) / "Items" / "a.xml").write_bytes(b"<Items/>")
     [problem] = _plan(desk).problems
     assert "the package changed after" in problem
-    assert 'checks.py new "14" --row "ID: what to do" --force' in problem
+    assert '(checks.py new "14" --again --force)' in problem
+    # The command it names works, and gives the same checks, open again.
+    assert _run(desk, "new", "14", "--again") == 1
+    assert _run(desk, "new", "14", "--again", "--force") == 0
+    record = checks.read_record(desk.text / PREFIX / RECORD)
+    assert record.rows == [checks.Check("A1", "Load a round")]
+    assert record.package == _hash_of(_package(desk))
 
 
 def test_another_game_version_only_warns(desk: Desk) -> None:
@@ -197,6 +315,16 @@ def test_another_game_version_only_warns(desk: Desk) -> None:
     assert plan.warnings == [
         f"the in-game checks were run on game 1.14.0.0; {GAME_VERSION} is installed"
     ]
+
+
+def test_two_records_for_one_version_stop(desk: Desk) -> None:
+    record = desk.record("14")
+    other = record.with_name(RECORD.replace("in-game", "In-Game"))
+    if other.exists():
+        pytest.skip("the disk ignores case, so there cannot be two")
+    other.write_bytes(record.read_bytes())
+    [problem] = _plan(desk).problems
+    assert problem.startswith("several records of in-game checks for 1.0.1")
 
 
 def test_the_record_is_not_a_text_draft(desk: Desk) -> None:
@@ -323,6 +451,25 @@ def test_the_hash_covers_what_the_upload_stages(desk: Desk) -> None:
     ]
 
 
+def test_the_hash_covers_linked_folders(desk: Desk) -> None:
+    """The uploader copies what a junction or symlink points to, so a change there counts."""
+    package = _package(desk)
+    target = desk.root / "Shared"
+    target.mkdir()
+    (target / "a.lua").write_bytes(b"return 1")
+    link = package / "Lua"
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    assert "Lua/a.lua" in [name for name, _ in checks.staged_files(package)]
+    before = _hash_of(package)
+    (target / "a.lua").write_bytes(b"return 2")
+    assert _hash_of(package) != before
+
+
 def test_the_hash_sees_names_and_every_other_filelist_change(desk: Desk) -> None:
     package = _package(desk)
     seen = {_hash_of(package)}
@@ -360,6 +507,8 @@ def test_new_writes_an_open_record_and_status_reads_it(
     assert _run(desk, "new", "14", *args, "--row", injected) == 0
     record = checks.read_record(desk.text / PREFIX / RECORD)
     assert (record.package, record.game) == (_hash_of(_package(desk)), GAME_VERSION)
+    assert record.left_out == ["F7", "F8", "UP1", "UP2", "UP3"]
+    assert record.never_run == ["UP1"]
     assert record.rows == [
         checks.Check("F6", "Two-handed item - Hold `a / b`; **aim**."),
         checks.Check("U0", "Load - Start a round."),
@@ -372,6 +521,78 @@ def test_new_writes_an_open_record_and_status_reads_it(
     assert "not run F6: Two-handed item - Hold" in out
     assert "STOP: in-game checks not run: F6, U0, R1" in out
     assert _plan(desk).problems != []
+
+
+def test_new_reads_a_table_without_area_and_do(desk: Desk) -> None:
+    testing = desk.root / "TESTING.md"
+    testing.write_text(TESTING, encoding="utf-8")
+    args = ["--testing", str(testing), "--ids", "UP1,UP2", "--row", "F7: Hold a or b"]
+    assert _run(desk, "new", "14", *args) == 0
+    record = checks.read_record(desk.text / PREFIX / RECORD)
+    assert record.rows == [
+        checks.Check("UP1", "`Refresh` - Check 6. - Not run."),
+        checks.Check("UP2", "`Spawn` - It has - an extra cell."),
+        checks.Check("F7", "Hold a or b"),
+    ]
+    assert record.left_out == ["U0", "F6", "F8", "UP3"]
+    assert record.never_run == []
+
+
+@pytest.mark.parametrize(
+    ("text", "never"),
+    [
+        ("Not run in game. Start a campaign.", True),
+        ("**Not run.** The wrench goes to the free slot.", True),
+        ("Multiplayer (not run)", True),
+        ("It has not been run.", True),
+        ("Never run in game", True),
+        ("The Lua does not run on a client.", False),
+        ("Run once in game.", False),
+    ],
+)
+def test_the_wordings_of_a_check_never_run(
+    tmp_path: Path, text: str, never: bool
+) -> None:
+    path = tmp_path / "T.md"
+    path.write_text(f"| # | Do |\n|---|---|\n| A1 | {text} |\n", encoding="utf-8")
+    ids = checks.left_out(checks.read_script(path), [])
+    assert ids == (["A1"], ["A1"] if never else [], [])
+
+
+def test_a_section_that_says_not_run_covers_its_own_rows_only(tmp_path: Path) -> None:
+    path = tmp_path / "T.md"
+    table = "| # | Do |\n|---|---|\n"
+    path.write_text(
+        f"# A\nRun in game.\n\n{table}| A1 | Look |\n"
+        f"## F\nIt has not been run in game: no row is confirmed.\n\n{table}"
+        f"| F6 | Hold a gun |\n| F7 | Not run. |\n\nMore:\n\n{table}| F8 | Swim |\n"
+        f"## G\n{table}| G1 | Walk |\n",
+        encoding="utf-8",
+    )
+    ids = checks.left_out(checks.read_script(path), [])
+    assert ids == (["A1", "F6", "F7", "F8", "G1"], ["F7"], ["F6", "F8"])
+
+
+def test_again_keeps_the_lists_and_refuses_a_lost_row(
+    desk: Desk, capsys: pytest.CaptureFixture[str]
+) -> None:
+    left = (
+        "Not included, never run in game: F9",
+        "Not included, maybe never run in game: F8",
+        "Not included: F8, F9",
+    )
+    rows = ("- [x] U0: a", "- [skip] F6: b | no gun")
+    record = desk.record("14", *rows, left_out=left)
+    assert _run(desk, "new", "14", "--again", "--force") == 0
+    made = checks.read_record(record)
+    assert made.rows == [checks.Check("U0", "a"), checks.Check("F6", "b")]
+    assert (made.left_out, made.never_run) == (["F8", "F9"], ["F9"])
+    assert made.maybe_run == ["F8"]
+    text = record.read_text(encoding="utf-8")
+    record.write_text(text.replace("- [ ] F6: b\n", ""), encoding="utf-8")
+    capsys.readouterr()
+    assert _run(desk, "new", "14", "--again", "--force") == 2
+    assert "(missing: F6)" in capsys.readouterr().err
 
 
 def test_status_is_ready_once_a_person_marked_the_rows(
@@ -408,15 +629,18 @@ def test_new_keeps_a_marked_record_unless_forced(desk: Desk, mark: str) -> None:
     ("args", "message"),
     [
         ([], "name the checks to run"),
-        (["--ids", "F6"], "--testing and --ids go together"),
-        (["--testing", "T"], "--testing and --ids go together"),
+        (["--ids", "F6"], "--ids needs --testing"),
+        (["--testing", "T"], "name the checks to run"),
+        (["--again", "--row", "F6: a"], "--again takes its checks from the record"),
+        (["--again"], "cannot read"),
+        (["--row", "F6,F7: a"], "may not hold spaces"),
         (["--row", "no id"], 'is not "ID: what to do"'),
         (["--row", "two words: text"], "may not hold spaces"),
         (["--row", "F6: "], "has no text"),
         (["--row", "F6: a", "--row", "F6: b"], "given more than once: F6"),
         (["--testing", "T", "--ids", "F9"], "has no check F9"),
-        (["--testing", "T", "--ids", "UP1"], "has no check UP1"),
-        (["--testing", "T", "--ids", "F7"], "one cell per column"),
+        (["--testing", "T", "--ids", "F7"], "it has 5 cells for 4 columns"),
+        (["--testing", "T", "--ids", "F7"], 'give it as --row "F7: what to do"'),
         (["--testing", "T", "--ids", "F8"], "several checks F8: lines 8, 9"),
     ],
 )

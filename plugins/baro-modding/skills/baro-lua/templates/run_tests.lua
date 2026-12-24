@@ -50,8 +50,10 @@ end
 
 -- Engine stubs -----------------------------------------------------------------------------------
 
--- The names the stubs claim the game has, as the lines --engine-members writes.
+-- The names the stubs claim the game has, as the lines --engine-members writes, and how many objects were
+-- made without a type name, so their members are not among them.
 local engine_names = {}
+local untyped_objects = 0
 
 -- Notes that the C# type `type_name` (its full name, a nested type as Outer+Nested) has these members, and
 -- returns them. Use it for a static class; with is_enum the values are its numbers and are checked too.
@@ -81,6 +83,8 @@ end
 local function clr_object(members, type_name)
     if type_name then
         engine_type(type_name, members)
+    else
+        untyped_objects = untyped_objects + 1
     end
     return setmetatable({}, {
         __index = function(_, key)
@@ -325,14 +329,23 @@ end)
 
 for i = 1, #(arg or {}) do
     if arg[i] == "--engine-members" then
+        local path = assert(arg[i + 1], "--engine-members needs a file name")
         local lines = {}
         for line in pairs(engine_names) do
             lines[#lines + 1] = line .. "\n"
         end
         table.sort(lines)
-        local file = assert(io.open(assert(arg[i + 1], "--engine-members needs a file name"), "w"))
-        file:write(table.concat(lines))
-        file:close()
+        real_print(string.format("engine members: %d names; %d clr_object stubs named no type and are not in them",
+            #lines, untyped_objects))
+        if #lines == 0 then
+            -- An older list left in place would be checked as if it were this run's.
+            os.remove(path)
+            real_print("engine members: nothing to write, " .. path .. " was not made: give the stubs type names")
+        else
+            local file = assert(io.open(path, "w"))
+            file:write(table.concat(lines))
+            file:close()
+        end
     end
 end
 
