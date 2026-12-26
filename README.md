@@ -86,3 +86,5 @@ Corrections are very welcome, above all "this changed in version X". For a rule,
 ## License
 
 [MIT](LICENSE) for everything in this repo. Barotrauma belongs to its owners, and this is an unofficial fan project.
+
+<sub>🤖 Generated with [Claude Code](https://claude.com/claude-code), built with [Orc-istration](https://github.com/Co0pDawg/Orc-istration) 🧌 in [Orca ADE](https://github.com/stablyai/orca) 🐋</sub>
