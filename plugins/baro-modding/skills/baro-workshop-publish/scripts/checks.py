@@ -1,11 +1,11 @@
-"""Record which in-game checks were run on a package, so publish.py can refuse an untested one.
+"""Record which in-game checks were run on a package, so publish.py can warn about an untested one.
 
   checks.py new SEL --row "F6: Hold a two-handed item" [--row ...]
                     [--testing TESTING.md --ids F6,U0] [--force]
                              Write the record for the package now in LocalMods, every check not run.
   checks.py new SEL --again [--force]
                              The same checks once more, all not run, for a package that changed.
-  checks.py status SEL       Say whether the record lets publish.py upload, and list each open check.
+  checks.py status SEL       Say whether the checks are complete, and list each open or failed one.
 
 SEL is a selector as in publish.py. --mod-dir LOCALMODS_FOLDER names the package when several match.
 The record is `<prefix> - in-game checks <version>.md` in the mod's text folder. It holds the
@@ -16,10 +16,11 @@ record then also lists the script's checks that were left out: which of those sa
 in game, and which stand under a text that says so for some or all of its section.
 A person marks the rows in the file: no command here marks one as passed or skipped. `new` refuses to
 replace a record that has a marked row unless --force is given.
+publish.py shows whatever is missing here as a warning and uploads all the same.
 
 Usage: python -I checks.py new|status SEL [options] [--config FILE]
-Exit codes: 0 written, or ready to publish; 1 not ready, or a marked record was kept; 2 usage,
-config or read error.
+Exit codes: 0 written, or the checks are complete; 1 not complete, or a marked record was kept;
+2 usage, config or read error.
 """
 
 from __future__ import annotations
@@ -118,24 +119,64 @@ class Record:
         return [row for row in self.rows if row.mark == mark]
 
 
+class MalformedRecordError(layout.LayoutError):
+    """A record breaks a rule of its format. `rows` holds the checks that could still be read."""
+
+    def __init__(self, message: str, rows: list[Check]) -> None:
+        super().__init__(message)
+        self.rows = rows
+
+
 @dataclass
 class Verdict:
-    """What a mod's record says about publishing its package. No problems means it may go."""
+    """What a mod's record says about the package.
+
+    `failed` and `problems` say why its checks are not complete; they warn and never stop an upload.
+    `unreadable` is set when the package itself cannot be read, which does stop one.
+    `outdated` is True when the record was made for another state of the package.
+    """
 
     command: str
     path: Path | None = None
     record: Record | None = None
+    failed: list[Check] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    unreadable: str | None = None
+    outdated: bool = False
+
+    @property
+    def complete(self) -> bool:
+        """True when a person ran the checks on exactly this package and none failed."""
+        return not (self.failed or self.problems or self.unreadable)
+
+    def state(self) -> str:
+        """Return the verdict in a few words, for a heading."""
+        if self.failed:
+            return "in-game checks FAILED"
+        return f"in-game checks {'complete' if self.complete else 'not complete'}"
+
+    def alerts(self) -> list[str]:
+        """Return a labelled line for each failed row, then one for each other problem."""
+        return [
+            f"CHECK FAILED: {row.ident}: {row.text}"
+            + (f" | {row.reason}" if row.reason else "")
+            for row in self.failed
+        ] + [f"CHECKS WARNING: {problem}" for problem in self.problems]
 
     def summary(self) -> list[str]:
         """Return the counts, every skipped row and the checks left out, as printable lines."""
         if self.record is None:
             return ["checks: no usable record"]
         skipped = self.record.marked(SKIPPED)
-        passed = len(self.record.marked(PASSED))
+        counts = f"{len(self.record.marked(PASSED))} passed, {len(skipped)} skipped"
+        for mark, word in ((FAILED, "FAILED"), (NOT_RUN, "not run")):
+            if rows := self.record.marked(mark):
+                counts += f", {len(rows)} {word}"
+        if self.outdated:
+            counts += " - on an earlier state of the package, not on this one"
         return [
-            f"checks: {passed} passed, {len(skipped)} skipped",
+            f"checks: {counts}",
             *(f"    skipped {r.ident}: {r.text} | {r.reason}" for r in skipped),
             *self.left_out(),
         ]
@@ -245,8 +286,8 @@ def format_record(title: str, record: Record) -> str:
         "",
         "> A person marks each row after doing it in the game: [x] passed, [fail] failed, or",
         '> [skip] with the reason at the end of the row after " | ".',
-        "> publish.py uploads only when no row is open or failed, at least one passed, and the",
-        "> package has not changed since this file was made. Start your own notes with >.",
+        "> publish.py warns when a row is open or failed, when none passed, and when the package",
+        "> changed after this file was made. Start your own notes with >.",
         "> Never remove or reword a row, or edit the lines below by hand: checks.py writes them.",
         "",
         f"Package: sha256:{record.package}",
@@ -298,7 +339,8 @@ def read_record(path: Path) -> Record:
     Every line must be blank, a heading, a `>` note, one of the lines `new` writes, or a row, and
     the rows must be exactly those on the Checks line. A mistyped, commented-out or deleted row is
     an error and never a check that silently went missing.
-    Raises layout.LayoutError when the file cannot be read or breaks one of these rules.
+    Raises layout.LayoutError when the file cannot be read, and MalformedRecordError when it breaks
+    one of these rules.
     """
     try:
         lines = path.read_text(encoding="utf-8-sig").splitlines()
@@ -346,7 +388,9 @@ def read_record(path: Path) -> Record:
     if len(listed) == 1:
         wrong += _row_differences(_split(listed[0]), rows)
     if wrong:
-        raise layout.LayoutError(f"{path.name} is malformed: {'; '.join(wrong)}")
+        raise MalformedRecordError(
+            f"{path.name} is malformed: {'; '.join(wrong)}", rows
+        )
     left_out = None if left == [NO_SCRIPT] else _split(left[0])
     return Record(
         package[0], game[0], rows, left_out, _split(never[0]), _split(maybe[0])
@@ -379,11 +423,16 @@ def _unused(path: Path) -> str:
 def evaluate(
     mod: layout.ModText, local: layout.LocalMod, game_version: str, command: str
 ) -> Verdict:
-    """Judge a package by its record; anything that cannot be read is a problem, never a pass.
+    """Judge a package by its record; anything that cannot be read is named, never taken as a pass.
 
     `command` is new_command's text, for the problems a new record solves.
     """
     verdict = Verdict(command)
+    package: str | None = None
+    try:
+        package = package_hash(local.folder)
+    except (OSError, ValueError, RecursionError) as err:
+        verdict.unreadable = f"cannot hash the package {local.folder}: {err}"
     records = [d for d in mod.drafts if d.kind == layout.CHECKS_KIND]
     fits = [d.path for d in records if d.version == local.version]
     # A check that failed on a version that never went out must not vanish with its number.
@@ -411,35 +460,33 @@ def evaluate(
         record = read_record(verdict.path)
     except layout.LayoutError as err:
         verdict.problems.append(str(err))
+        if isinstance(err, MalformedRecordError):
+            verdict.failed = [row for row in err.rows if row.mark == FAILED]
         return verdict
     verdict.record = record
+    verdict.failed = record.marked(FAILED)
 
-    def stop(rows: list[Check], what: str) -> None:
+    def warn(rows: list[Check], what: str) -> None:
         if rows:
             verdict.problems.append(
                 f"{what}: {', '.join(r.ident for r in rows)} ({name})"
             )
 
-    stop(record.marked(NOT_RUN), "in-game checks not run")
-    stop(record.marked(FAILED), "in-game checks failed")
+    warn(record.marked(NOT_RUN), "in-game checks not run")
     unexplained = [r for r in record.marked(SKIPPED) if not re.search(r"\w", r.reason)]
-    stop(
+    warn(
         unexplained,
         "in-game checks skipped without a reason, written '- [skip] ID: text | reason'",
     )
     if not record.marked(PASSED):
         verdict.problems.append(f"no in-game check passed ({name})")
-    try:
-        package = package_hash(local.folder)
-    except (OSError, ValueError, RecursionError) as err:
-        verdict.problems.append(f"cannot hash the package {local.folder}: {err}")
-    else:
-        if package != record.package:
-            verdict.problems.append(
-                f"the package changed after {name} was made (sha256 {record.package[:12]} then, "
-                f"{package[:12]} now): test it again on a new record of the same checks "
-                f"({command} --again --force)"
-            )
+    if package is not None and package != record.package:
+        verdict.outdated = True
+        verdict.problems.append(
+            f"the package changed after {name} was made (sha256 {record.package[:12]} then, "
+            f"{package[:12]} now): to test it again, make a new record of the same checks "
+            f"({command} --again --force)"
+        )
     if record.game != game_version:
         verdict.warnings.append(
             f"the in-game checks were run on game {record.game}; {game_version} is installed"
@@ -689,21 +736,22 @@ def _new(
 
 
 def _status(verdict: Verdict, prefix: str) -> int:
-    print(f"== {prefix}: {'STOPPED' if verdict.problems else 'READY'}")
+    print(f"== {prefix}: {verdict.state()}")
     if verdict.path is not None:
         print(f"  record: {verdict.path}")
     lines = verdict.summary()
     if verdict.record is not None:
         lines += [
-            f"    {'failed' if row.mark == FAILED else 'not run'} {row.ident}: {row.text}"
+            f"    not run {row.ident}: {row.text}"
             + (f" | {row.reason}" if row.reason else "")
-            for row in verdict.record.rows
-            if row.mark in (NOT_RUN, FAILED)
+            for row in verdict.record.marked(NOT_RUN)
         ]
+    lines += verdict.alerts()
     lines += [f"warning: {w}" for w in verdict.warnings]
-    lines += [f"STOP: {p}" for p in verdict.problems]
+    if verdict.unreadable is not None:
+        lines.append(f"STOP: {verdict.unreadable}")
     print("\n".join(f"  {line}" for line in lines))
-    return 1 if verdict.problems else 0
+    return 0 if verdict.complete else 1
 
 
 def _chosen(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Record | None:
@@ -737,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     new = commands.add_parser("new", help="write a record with every check not run")
     status = commands.add_parser(
-        "status", help="say whether the record allows a publish"
+        "status", help="say whether the in-game checks are complete"
     )
     for sub in (new, status):
         sub.add_argument("selector", metavar="SEL", help="the mod, as in publish.py")

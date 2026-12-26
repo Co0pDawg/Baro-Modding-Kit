@@ -1,10 +1,11 @@
-"""`checks.py` and the release gate in `publish.py`: records, the package hash, and what stops an upload."""
+"""`checks.py` and the release gate in `publish.py`: records, the package hash, and what warns before an upload."""
 
 from __future__ import annotations
 
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -60,6 +61,14 @@ def _plan(desk: Desk) -> publish.Plan:
     )
 
 
+def _problems(desk: Desk) -> list[str]:
+    """Return what the record says is missing, after checking that none of it stops the mod."""
+    plan = _plan(desk)
+    assert plan.ok, plan.problems
+    assert plan.checks is not None and not plan.checks.complete
+    return plan.checks.problems
+
+
 def _run(desk: Desk, *args: str) -> int:
     return checks.main([*args, "--config", str(desk.config_path)])
 
@@ -93,12 +102,12 @@ def test_passed_and_explained_rows_let_the_mod_go(desk: Desk) -> None:
     assert lines[at + 1] == "      skipped F14: Multiplayer | no second player"
 
 
-def test_no_record_stops(desk: Desk) -> None:
-    [problem] = _plan(desk).problems
+def test_no_record_warns(desk: Desk) -> None:
+    [problem] = _problems(desk)
     assert problem.startswith("no record of in-game checks for 1.0.1 (make one with ")
     # The record of another version does not count.
     desk.record("14").rename(desk.text / PREFIX / RECORD.replace("1.0.1", "1.0.0"))
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     assert problem.startswith("no record of in-game checks for 1.0.1")
 
 
@@ -121,7 +130,7 @@ def test_a_record_in_done_does_not_count(desk: Desk) -> None:
     done = desk.text / PREFIX / "done"
     done.mkdir()
     record.rename(done / RECORD)
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     assert "in-game checks for 1.0.1 are already in done/" in problem
 
 
@@ -129,7 +138,6 @@ def test_a_record_in_done_does_not_count(desk: Desk) -> None:
     ("rows", "problem"),
     [
         (["- [x] U0: a", "- [ ] F6: b"], "in-game checks not run: F6"),
-        (["- [x] U0: a", "- [fail] F6: b"], "in-game checks failed: F6"),
         (
             ["- [x] U0: a", "- [skip] F6: b"],
             "without a reason, written '- [skip] ID: text | reason'",
@@ -160,11 +168,11 @@ def test_a_record_in_done_does_not_count(desk: Desk) -> None:
         (["- [x] U0: a", "Not included: none"], "exactly one 'Not included: <ids>'"),
     ],
 )
-def test_an_unfinished_or_malformed_record_stops(
+def test_an_unfinished_or_malformed_record_warns(
     desk: Desk, rows: list[str], problem: str
 ) -> None:
     desk.record("14", *rows)
-    problems = _plan(desk).problems
+    problems = _problems(desk)
     assert len(problems) == 1 and problem in problems[0], problems
 
 
@@ -177,17 +185,17 @@ def test_an_unfinished_or_malformed_record_stops(
         ("u0", "(extra: U0)"),
     ],
 )
-def test_rows_that_are_not_the_chosen_checks_stop(
+def test_rows_that_are_not_the_chosen_checks_warn(
     desk: Desk, listed: str, problem: str
 ) -> None:
     desk.record("14", "- [x] U0: a", listed=listed)
-    [found] = _plan(desk).problems
+    [found] = _problems(desk)
     assert f"the rows are not those of its Checks: line {problem}" in found
 
 
 def test_a_malformed_record_names_the_allowed_forms(desk: Desk) -> None:
     desk.record("14", "- [x] U0: a", "- [done] F6: b")
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     for form in ("- [ ] ID", "- [x] ID", "- [fail] ID", "- [skip] ID: text | reason"):
         assert form in problem
     assert "notes (>)" in problem
@@ -266,27 +274,27 @@ def test_a_record_must_say_what_was_left_out(
     desk: Desk, left_out: tuple[str, ...]
 ) -> None:
     desk.record("14", left_out=left_out)
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     assert "it needs exactly one 'Not included" in problem
 
 
 @pytest.mark.parametrize("missing", ["Package:", "Game:", "Checks:"])
-def test_a_record_without_its_header_lines_stops(desk: Desk, missing: str) -> None:
+def test_a_record_without_its_header_lines_warns(desk: Desk, missing: str) -> None:
     record = desk.record("14")
     lines = record.read_text(encoding="utf-8").splitlines()
     kept = [line for line in lines if not line.startswith(missing)]
     record.write_text("\n".join(kept), encoding="utf-8")
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     assert f"it needs exactly one '{missing}" in problem
 
 
-def test_an_unreadable_record_stops(
+def test_an_unreadable_record_warns(
     desk: Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record = desk.record("14")
     good = record.read_bytes()
     record.write_bytes(good + b"> \x92\n")
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     assert problem.startswith(f"cannot read {record}")
 
     record.write_bytes(good)
@@ -298,14 +306,14 @@ def test_an_unreadable_record_stops(
         return real(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", denied)
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     assert problem == f"cannot read {record}: in use"
 
 
 def test_an_unreadable_package_file_stops(
     desk: Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    desk.record("14")
+    record = desk.record("14")
     real = Path.read_bytes
 
     def denied(self: Path) -> bytes:
@@ -314,14 +322,22 @@ def test_an_unreadable_package_file_stops(
         return real(self)
 
     monkeypatch.setattr(Path, "read_bytes", denied)
-    [problem] = _plan(desk).problems
+    plan = _plan(desk)
+    [problem] = plan.problems
     assert problem.startswith("cannot hash the package") and "in use" in problem
+    # It is the package that cannot be read, so it stops the mod without a record too.
+    record.unlink()
+    assert _plan(desk).problems == [problem]
+    calls: list[str] = []
+    monkeypatch.setattr(publish, "run_uploader", _uploader(calls))
+    assert not publish.publish_one(plan, desk.root / "x.exe", datetime(2026, 12, 23))
+    assert calls == ["check"]
 
 
-def test_a_changed_package_stops_and_names_the_way_out(desk: Desk) -> None:
+def test_a_changed_package_warns_and_names_the_way_out(desk: Desk) -> None:
     desk.record("14")
     (_package(desk) / "Items" / "a.xml").write_bytes(b"<Items/>")
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     assert "the package changed after" in problem
     assert '(checks.py new "14" --again --force)' in problem
     # The command it names works, and gives the same checks, open again.
@@ -341,13 +357,13 @@ def test_another_game_version_only_warns(desk: Desk) -> None:
     ]
 
 
-def test_two_records_for_one_version_stop(desk: Desk) -> None:
+def test_two_records_for_one_version_warn(desk: Desk) -> None:
     record = desk.record("14")
     other = record.with_name(RECORD.replace("in-game", "In-Game"))
     if other.exists():
         pytest.skip("the disk ignores case, so there cannot be two")
     other.write_bytes(record.read_bytes())
-    [problem] = _plan(desk).problems
+    [problem] = _problems(desk)
     assert problem.startswith("several records of in-game checks for 1.0.1")
 
 
@@ -364,19 +380,157 @@ def test_the_record_is_not_a_text_draft(desk: Desk) -> None:
 # publish.py around the gate
 
 
-def test_dry_run_and_yes_both_stop(
+def _changed_package(desk: Desk) -> None:
+    desk.record("14")
+    (_package(desk) / "Items" / "new.xml").write_bytes(b"<Items />")
+
+
+def _undecodable(desk: Desk) -> None:
+    record = desk.record("14")
+    record.write_bytes(record.read_bytes() + b"> \x92\n")
+
+
+@pytest.mark.parametrize(
+    ("prepare", "state", "alert"),
+    [
+        (
+            lambda desk: None,
+            "not complete",
+            "CHECKS WARNING: no record of in-game checks for 1.0.1",
+        ),
+        (
+            lambda desk: desk.record("14", "- [x] U0: a", "- [ ] F6: b"),
+            "not complete",
+            "CHECKS WARNING: in-game checks not run: F6",
+        ),
+        (
+            lambda desk: desk.record("14", "- [x] U0: a", "- [fail] F6: b | crashed"),
+            "FAILED",
+            "CHECK FAILED: F6: b | crashed",
+        ),
+        (
+            lambda desk: desk.record("14", "- [x] U0: a", "- [skip] F6: b"),
+            "not complete",
+            "CHECKS WARNING: in-game checks skipped without a reason",
+        ),
+        (
+            lambda desk: desk.record("14", "- [skip] F6: b | no gun"),
+            "not complete",
+            "CHECKS WARNING: no in-game check passed",
+        ),
+        (
+            _changed_package,
+            "not complete",
+            "CHECKS WARNING: the package changed after",
+        ),
+        (_undecodable, "not complete", "CHECKS WARNING: cannot read"),
+        (
+            lambda desk: desk.record("14", "- [x] U0: a", "- [done] F6: b"),
+            "not complete",
+            f"CHECKS WARNING: {RECORD} is malformed",
+        ),
+    ],
+    ids=["none", "open", "failed", "skip", "no-pass", "changed", "unreadable", "form"],
+)
+def test_no_record_problem_blocks_an_upload(
+    desk: Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prepare: Callable[[Desk], object],
+    state: str,
+    alert: str,
+) -> None:
+    prepare(desk)
+    record = desk.text / PREFIX / RECORD
+    before = record.read_bytes() if record.exists() else None
+    calls: list[str] = []
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    monkeypatch.setattr(publish, "run_uploader", _uploader(calls))
+    for mode in ([], ["--yes"]):
+        assert publish.main(["14", *mode, "--config", str(desk.config_path)]) == 0
+        out = capsys.readouterr().out
+        assert f"== 14 Assigned Suits: READY (in-game checks {state})\n" in out
+        # Once in the plan, and not again when the package is read again before the upload.
+        assert out.count(f"  {alert}") == 1
+        assert "STOP" not in out
+    assert calls == ["check", "publish"]
+    # The record is evidence: it stays as the person left it, and is not filed as finished.
+    done = desk.text / PREFIX / "done"
+    assert not (done / RECORD).exists()
+    assert (done / f"{PREFIX} - change note 1.0.1.txt").is_file()
+    assert (record.read_bytes() if record.exists() else None) == before
+    left = f"  left {RECORD} where it is: in-game checks {state}\n"
+    assert (left in out) == (before is not None)
+
+
+def test_a_record_from_before_a_rename_only_warns(desk: Desk) -> None:
+    record = desk.record("14", "- [x] U0: a", "- [fail] F6: b")
+    old = record.with_name("14 Old Suits - in-game checks 1.0.0.md")
+    record.rename(old)
+    plan = _plan(desk)
+    assert plan.ok, plan.problems
+    assert plan.text is not None and plan.text.prefix == PREFIX
+    assert plan.warnings == [f"not used: {old.name} (failed: F6)"]
+
+
+def test_other_problems_still_stop_a_mod_with_open_checks(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    desk.record("14", "- [x] U0: a", "- [ ] F6: Two-handed item")
+    desk.record("14", "- [fail] F6: b")
+    (desk.text / PREFIX / f"{PREFIX} - change note 1.0.1.txt").unlink()
     calls: list[str] = []
     monkeypatch.setattr(publish, "game_running", lambda: False)
     monkeypatch.setattr(publish, "run_uploader", _uploader(calls))
     for mode in ([], ["--yes"]):
         assert publish.main(["14", *mode, "--config", str(desk.config_path)]) == 1
         out = capsys.readouterr().out
-        assert "== 14 Assigned Suits: STOPPED" in out
-        assert "STOP: in-game checks not run: F6" in out
+        assert "== 14 Assigned Suits: STOPPED (in-game checks FAILED)" in out
+        assert "STOP: no change note draft" in out
+        assert "CHECK FAILED: F6: b" in out
     assert calls == []
+
+
+def test_failed_rows_come_first_and_the_counts_name_every_mark(desk: Desk) -> None:
+    desk.record("14", "- [ ] U0: a", "- [x] U1: b", "- [fail] F6: c", "- [fail] F7: d")
+    lines = publish.format_plan(_plan(desk))
+    assert "  checks: 1 passed, 0 skipped, 2 FAILED, 1 not run" in lines
+    at = lines.index("  CHECK FAILED: F6: c")
+    assert lines[at + 1] == "  CHECK FAILED: F7: d"
+    assert lines[at + 2].startswith("  CHECKS WARNING: in-game checks not run: U0")
+
+
+def test_a_failed_row_shows_even_when_the_record_is_malformed(desk: Desk) -> None:
+    desk.record("14", "- [x] U0: a", "- [fail] F6: b | crashed", "oops")
+    plan = _plan(desk)
+    assert plan.ok
+    lines = publish.format_plan(plan)
+    assert lines[0].endswith("READY (in-game checks FAILED)")
+    assert "  CHECK FAILED: F6: b | crashed" in lines
+
+
+def test_passes_on_another_package_are_not_counted_as_passes_on_this_one(
+    desk: Desk,
+) -> None:
+    _changed_package(desk)
+    [line] = [x for x in publish.format_plan(_plan(desk)) if x.startswith("  checks:")]
+    assert line.endswith("on an earlier state of the package, not on this one")
+
+
+def test_a_record_left_after_a_publish_is_named_for_the_next_version(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk.record("14", "- [x] U0: a", "- [fail] F6: b", "- [ ] F7: c")
+    monkeypatch.setattr(publish, "game_running", lambda: False)
+    monkeypatch.setattr(publish, "run_uploader", _uploader([]))
+    assert publish.main(["14", "--yes", "--config", str(desk.config_path)]) == 0
+    # The publish rewrote filelist.xml, and the record still fits the package.
+    plan = _plan(desk)
+    assert plan.checks is not None and not plan.checks.outdated
+    filelist = _package(desk) / "filelist.xml"
+    text = filelist.read_text(encoding="utf-8").replace("1.0.1", "1.0.2")
+    filelist.write_text(text, encoding="utf-8")
+    warnings = _plan(desk).warnings
+    assert f"not used: {RECORD} (failed: F6; not run: F7)" in warnings
 
 
 def test_only_check_steam_needs_no_record(
@@ -404,7 +558,7 @@ def test_an_upload_moves_the_record_to_done(
     assert (desk.text / PREFIX / "done" / RECORD).is_file()
 
 
-def test_a_package_changed_after_planning_is_not_uploaded(
+def test_a_package_changed_after_planning_warns_before_the_upload(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     desk.record("14")
@@ -413,12 +567,14 @@ def test_a_package_changed_after_planning_is_not_uploaded(
     (_package(desk) / "Items" / "new.xml").write_bytes(b"<Items />")
     calls: list[str] = []
     monkeypatch.setattr(publish, "run_uploader", _uploader(calls))
-    assert not publish.publish_one(plan, desk.root / "x.exe", datetime(2026, 12, 23))
-    assert calls == ["check"]
-    assert "STOP: the package changed after" in capsys.readouterr().out
+    assert publish.publish_one(plan, desk.root / "x.exe", datetime(2026, 12, 23))
+    assert calls == ["check", "publish"]
+    assert "  CHECKS WARNING: the package changed after" in capsys.readouterr().out
+    # The passes in the record are not for what went out, so it is not filed as finished.
+    assert (desk.text / PREFIX / RECORD).is_file()
 
 
-def test_a_package_changed_while_the_images_are_prepared_is_not_uploaded(
+def test_a_package_changed_while_the_images_are_prepared_warns(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     desk.record("14")
@@ -431,9 +587,11 @@ def test_a_package_changed_while_the_images_are_prepared_is_not_uploaded(
     calls: list[str] = []
     monkeypatch.setattr(publish, "run_uploader", _uploader(calls))
     monkeypatch.setattr(screens, "prepare", prepare)
-    assert not publish.publish_one(plan, desk.root / "x.exe", datetime(2026, 12, 23))
-    assert calls == ["check"]
-    assert "STOP: the package changed after" in capsys.readouterr().out
+    assert publish.publish_one(plan, desk.root / "x.exe", datetime(2026, 12, 23))
+    assert calls == ["check", "publish"]
+    assert "  CHECKS WARNING: the package changed after" in capsys.readouterr().out
+    # The passes in the record are not for what went out, so it is not filed as finished.
+    assert (desk.text / PREFIX / RECORD).is_file()
 
 
 def test_a_failed_first_upload_retries_on_the_same_record(tmp_path: Path) -> None:
@@ -559,10 +717,10 @@ def test_new_writes_an_open_record_and_status_reads_it(
     capsys.readouterr()
     assert _run(desk, "status", "14") == 1
     out = capsys.readouterr().out
-    assert "== 14 Assigned Suits: STOPPED" in out
+    assert "== 14 Assigned Suits: in-game checks not complete" in out
     assert "not run F6: Two-handed item - Hold" in out
-    assert "STOP: in-game checks not run: F6, U0, R1" in out
-    assert _plan(desk).problems != []
+    assert "CHECKS WARNING: in-game checks not run: F6, U0, R1" in out
+    assert "STOP" not in out
 
 
 def test_new_reads_a_table_without_area_and_do(desk: Desk) -> None:
@@ -655,9 +813,11 @@ def test_status_is_ready_once_a_person_marked_the_rows(
     capsys.readouterr()
     assert _run(desk, "status", "14") == 0
     out = capsys.readouterr().out
-    assert "READY" in out and "checks: 1 passed, 1 skipped" in out
+    assert "== 14 Assigned Suits: in-game checks complete" in out
+    assert "checks: 1 passed, 1 skipped" in out
     assert "skipped F6: b | no gun" in out
-    assert _plan(desk).ok
+    plan = _plan(desk)
+    assert plan.checks is not None and plan.checks.complete
 
 
 @pytest.mark.parametrize("mark", ["x", "fail", "skip", "done"])
@@ -733,7 +893,7 @@ def test_a_failure_note_stays_out_of_the_check_when_it_is_run_again(
 ) -> None:
     record = desk.record("14", "- [fail] F6: Hold a gun | crashed twice")
     assert _run(desk, "status", "14") == 1
-    assert "failed F6: Hold a gun | crashed twice" in capsys.readouterr().out
+    assert "CHECK FAILED: F6: Hold a gun | crashed twice" in capsys.readouterr().out
     assert _run(desk, "new", "14", "--again", "--force") == 0
     assert checks.read_record(record).rows == [checks.Check("F6", "Hold a gun")]
 

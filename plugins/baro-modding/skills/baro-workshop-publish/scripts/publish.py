@@ -13,12 +13,13 @@ Overrides, for one SEL only: --description FILE, --change-note FILE, --preview F
 The config (default %APPDATA%/baro-workshop-publish/config.json, see config.example.json) names
 the game, LocalMods, Workshop Text, preview and screenshot folders. The rules for which files are
 used are in ../SKILL.md. A mod with any problem is skipped; the others go ahead.
-Every mod needs a record of its in-game checks for exactly the package being uploaded, made with
-checks.py and marked by a person; there is no option to go without it.
+Every plan shows the record of the in-game checks for exactly the package being uploaded, made with
+checks.py and marked by a person. Failed, open or missing checks are labelled warnings (CHECK FAILED,
+CHECKS WARNING): they do not stop the mod or change the exit code.
 After an upload: the LocalMods filelist.xml gets modversion, steamworkshopid and gameversion
-and drops expectedhash and installtime (as the game does), the used description, change note and
-checks record move into done/, and uploaded gallery images are recorded in the screenshot
-folder's .published.json.
+and drops expectedhash and installtime (as the game does), the used description and change note
+move into done/, and uploaded gallery images are recorded in the screenshot folder's
+.published.json. A checks record moves too when it is complete; otherwise it stays as it is.
 With collectionId configured, a new public item is then added to that Workshop collection; a
 failure there prints a FAILED line with the collection.py command to finish it and leaves the
 exit code unchanged.
@@ -340,7 +341,8 @@ def plan_mod(
     plan.checks = checks.evaluate(
         mod, local, game_version, checks.new_command(selector, ov.mod_dir)
     )
-    plan.problems += plan.checks.problems
+    if plan.checks.unreadable is not None:
+        plan.problems.append(plan.checks.unreadable)
     plan.warnings += plan.checks.warnings
     if ov.visibility is not None:
         plan.visibility = ov.visibility
@@ -513,6 +515,8 @@ def format_plan(plan: Plan) -> list[str]:
     """Return the plan as printable lines."""
     head = plan.text.prefix if plan.text else plan.selector
     lines = [f"== {head}: {'READY' if plan.ok else 'STOPPED'}"]
+    if plan.checks is not None and not plan.checks.complete:
+        lines[0] += f" ({plan.checks.state()})"
     if plan.local is not None:
         kind = (
             "new item"
@@ -569,6 +573,7 @@ def format_plan(plan: Plan) -> list[str]:
             lines.append(f"  collection:   {collection}")
     if plan.checks is not None:
         lines += [f"  {line}" for line in plan.checks.summary()]
+        lines += [f"  {line}" for line in plan.checks.alerts()]
     lines += [f"  warning: {w}" for w in plan.warnings]
     lines += [f"  STOP: {p}" for p in plan.problems]
     return lines
@@ -967,12 +972,15 @@ def publish_one(
             return False
         # Planning may be long past (an earlier mod's upload, the Steam check, the images),
         # so this is the last thing before the uploader copies the package.
-        changed = checks.evaluate(
+        verdict = checks.evaluate(
             plan.text, plan.local, plan.game_version, plan.checks.command
-        ).problems
-        if changed:
-            print("\n".join(f"  STOP: {problem}" for problem in changed))
+        )
+        if verdict.unreadable is not None:
+            print(f"  STOP: {verdict.unreadable}")
             return False
+        for alert in verdict.alerts():
+            if alert not in plan.checks.alerts():
+                print(f"  {alert}")
         job_path = Path(tmp) / "job.json"
         job_path.write_text(
             json.dumps(build_job(plan, gallery), indent=2), encoding="utf-8"
@@ -1017,7 +1025,9 @@ def publish_one(
             f"  filelist.xml: modversion {plan.version}, steamworkshopid {workshop_id}"
         )
     text_folder = plan.text.folder
-    texts = (plan.description, plan.change_note, plan.checks.path)
+    # done/ would hide a record's open and failed rows from the plan of the next version.
+    record = verdict.path if verdict.complete else None
+    texts = (plan.description, plan.change_note, record)
     used = [p for p in texts if p is not None]
     step(
         "moving the text into done/",
@@ -1025,6 +1035,8 @@ def publish_one(
             "\n".join(f"  {line}" for line in move_to_done(used, text_folder))
         ),
     )
+    if verdict.path is not None and not verdict.complete:
+        print(f"  left {verdict.path.name} where it is: {verdict.state()}")
     if (plan.new or plan.pending) and plan.collection_id and workshop_id:
         add_to_collection(
             plan, exe, workshop_id, plan.visibility or live_visibility, timeout_arg
