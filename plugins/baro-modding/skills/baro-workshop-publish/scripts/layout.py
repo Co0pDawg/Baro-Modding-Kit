@@ -189,7 +189,10 @@ def folder_prefixes(folder: Path) -> set[str]:
 
 @dataclass
 class ModText:
-    """A selected package: its text folder, file-name prefix and drafts."""
+    """A selected package: its text folder, file-name prefix and drafts.
+
+    `drafts` also holds checks records under an older name of the mod, so they stay in sight.
+    """
 
     folder: Path
     prefix: str
@@ -246,9 +249,17 @@ def resolve_selector(text_root: Path, selector: str) -> ModText:
         )
     folder = hits[0]
     top, done = _drafts(folder), _drafts(folder / "done")
-    prefixes = sorted({d.prefix for d in top if d.letter == letter}) or sorted(
-        {d.prefix for d in done if d.letter == letter}
-    )
+    # A checks record names the package only when no text does: one left from before the mod was
+    # renamed must not stop it.
+    prefixes: list[str] = []
+    for drafts, records in ((top, False), (done, False), (top, True), (done, True)):
+        prefixes = prefixes or sorted(
+            {
+                d.prefix
+                for d in drafts
+                if d.letter == letter and (d.kind == CHECKS_KIND) == records
+            }
+        )
     if letter and not prefixes:
         raise LayoutError(f"{selector}: no {letter} package drafts in {folder.name}")
     if not letter:
@@ -266,7 +277,11 @@ def resolve_selector(text_root: Path, selector: str) -> ModText:
     return ModText(
         folder=folder,
         prefix=prefix,
-        drafts=[d for d in top if d.prefix == prefix],
+        drafts=[
+            d
+            for d in top
+            if d.prefix == prefix or (d.kind == CHECKS_KIND and d.letter == letter)
+        ],
         done=[d for d in done if d.prefix == prefix],
     )
 

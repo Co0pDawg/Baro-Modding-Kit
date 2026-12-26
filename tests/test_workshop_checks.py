@@ -463,6 +463,16 @@ def test_no_record_problem_blocks_an_upload(
     assert (left in out) == (before is not None)
 
 
+def test_a_record_from_before_a_rename_only_warns(desk: Desk) -> None:
+    record = desk.record("14", "- [x] U0: a", "- [fail] F6: b")
+    old = record.with_name("14 Old Suits - in-game checks 1.0.0.md")
+    record.rename(old)
+    plan = _plan(desk)
+    assert plan.ok, plan.problems
+    assert plan.text is not None and plan.text.prefix == PREFIX
+    assert plan.warnings == [f"not used: {old.name} (failed: F6)"]
+
+
 def test_other_problems_still_stop_a_mod_with_open_checks(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
