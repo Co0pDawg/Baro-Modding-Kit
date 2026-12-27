@@ -1,11 +1,11 @@
 ---
 name: baro-workshop-publish
-description: Publish or update Barotrauma mods on the Steam Workshop from prepared text files, the way the game's Publish tab does (staged copy, title, description, change note, tags, preview, gallery screenshots), collect in-game screenshots for a mod's Workshop gallery, and keep a Workshop collection in sync (adding new mods and syncing items or description). Use when asked to publish, upload or update a mod on the Workshop, add screenshots to a mod's Workshop page, or inspect or sync a Workshop collection.
+description: Publish or update Barotrauma mods on the Steam Workshop from prepared text files, the way the game's Publish tab does (staged copy, title, description, change note, tags, preview, gallery screenshots), collect in-game screenshots for a mod's Workshop gallery, replace only a published item's description, and keep a Workshop collection in sync (adding new mods and syncing items or description). Use when asked to publish, upload or update a mod on the Workshop, change only its page text, add screenshots to a mod's Workshop page, or inspect or sync a Workshop collection.
 ---
 
 # Publishing mods to the Steam Workshop
 
-`scripts/publish.py` turns "publish 10, 14 and 16" into one command. It reads the mod's text files and its LocalMods package, prints exactly what it would send, and uploads only with `--yes`. It warns when the mod's in-game checks were not all run on exactly that package; `scripts/checks.py` makes and reads their record. `scripts/screens.py` collects screenshots for the Workshop gallery. `scripts/collection.py` checks and syncs a Workshop collection's items and description. The upload itself is done by `uploader/`, a small .NET program that uses Steamworks.NET; it is the only part that talks to Steam.
+`scripts/publish.py` turns "publish 10, 14 and 16" into one command. It reads the mod's text files and its LocalMods package, prints exactly what it would send, and uploads only with `--yes`. It warns when the mod's in-game checks were not all run on exactly that package; `scripts/checks.py` makes and reads their record. `scripts/screens.py` collects screenshots for the Workshop gallery. `scripts/collection.py` checks and syncs a Workshop collection's items and description. `scripts/describe.py` replaces only the description of a published mod. The upload itself is done by `uploader/`, a small .NET program that uses Steamworks.NET; it is the only part that talks to Steam.
 
 Publishing is public and hard to take back. Always run the dry run first and show it to the person. Only run `--yes` when they have read the plan and asked for it. Never pick between candidate files yourself: when the plan says several files fit, ask which one.
 
@@ -95,6 +95,8 @@ python -I scripts/publish.py 14 --only-check-steam read the item's current title
 python -I scripts/screens.py pull --mod 14 --last 3          the 3 newest F12 screenshots
 python -I scripts/screens.py pull --mod 14 --since "2026-12-15 20:00"
 python -I scripts/screens.py list
+python -I scripts/describe.py ID FILE              dry run: sizes and a diff of a published mod's description
+python -I scripts/describe.py ID FILE --yes        replace only that description, then read it back
 python -I scripts/collection.py status             list collection items and own mods not in it
 python -I scripts/collection.py sync               dry run: what would be added and whether description differs
 python -I scripts/collection.py sync --yes         add missing own mods to the collection
@@ -115,6 +117,15 @@ Mirroring the game's Publish tab (Barotrauma 1.15.38.1, `PublishTab.cs`, client 
 4. After success: writes `modversion`, `steamworkshopid` and `gameversion` into the LocalMods `filelist.xml` (other attributes and the file's formatting kept, `expectedhash`/`installtime` dropped as the game does), moves the used description and change note, and the checks record if it is complete, into `done/`, records the gallery images in `.published.json`, adds a newly published public item to `collectionId` when configured, and prints the item's link. The collection step never fails the publish: when it fails it prints a `collection: FAILED` line with the command that finishes the job, and the exit code stays as it was. If one of the local after-steps fails after the upload, the others still run and the mod is reported as failed with the step named. If Steam says the Workshop legal agreement needs accepting, the item stays hidden until it is accepted on that page.
 
 It never publishes to another app, never removes items from a collection, and never removes gallery images.
+
+## Description only
+
+`scripts/describe.py ID FILE` changes the page text of a mod that is already published and sends nothing else: no title, content, preview, tags, version or change note. It needs no config file and touches no LocalMods or draft file.
+
+- The dry run prints the item's title, both sizes and a diff. Check that the title and the file belong together before adding `--yes`.
+- `--yes` sends the text (`SetItemDescription` + `SubmitItemUpdate` with no change note), then reads the item again and compares it exactly. `NOT CONFIRMED` (exit 1) means Steam accepted the update but the read-back did not match. After `FAILED`, run the dry run again to see what Steam has.
+- It stops while Barotrauma is running, for another account's item, for a collection (use `collection.py`), and for a file that is not UTF-8, is empty or is over 7999 bytes. It does nothing when Steam already has exactly the same text.
+- **Line endings count.** Steam stores the text byte for byte, so a CRLF is 2 bytes and an LF is 1. The file is sent as it is, never converted; when a CRLF file is over the limit, the message says how big it would be with LF. The limit here is 7999, not 8000, because Steam returns the text in an 8000-byte buffer that includes a terminating NUL, so the last byte of an 8000-byte text could not be read back.
 
 ## Collection
 
@@ -137,4 +148,5 @@ Set `collectionId` (Workshop item id string) and optionally `collectionText` (pa
 
 - Uploading while the game is running: refused until someone has tested that the Steam API can run in both at once.
 - The first real upload: do a low-risk update with the person watching, then a new item, then a gallery upload.
+- `describe.py --yes` has not run against Steam yet. Do one low-risk item first, and check that its Change Notes tab has no new entry. Steam may still move the item's "Updated" date. How Steam itself enforces the 8000 limit (bytes, and whether it refuses or cuts) is not tested.
 - The `collection` verb's writes (`AddDependency`, the description-only update) have not run through the uploader yet, only through a one-off script; run the first `collection.py sync --yes` with the person watching. After the first `sync --description --yes`, check the collection's Change Notes tab for a new entry and that `collection.py sync` then says the description matches.

@@ -86,6 +86,11 @@ public class UploaderProtocolTests
         { ["publish"], "usage:" },
         { ["publish", "--job", "a.json", "--item", "5"], "usage:" },
         { ["collection"], "usage:" },
+        { ["describe"], "usage:" },
+        { ["describe", "--id", "11"], "usage:" },
+        { ["describe", "--description-file", "desc.txt"], "usage:" },
+        { ["describe", "--id", "11", "--add", "22", "--description-file", "desc.txt"], "usage:" },
+        { ["describe", "--id", "abc", "--description-file", "desc.txt"], "--id abc is not a Workshop item id" },
         { ["collection", "--id", "3853003996"], "usage:" },
         { ["collection", "--add", "11"], "usage:" },
         { ["collection", "--id", "0", "--add", "11"], "--id 0 is not a Workshop item id" },
@@ -165,6 +170,20 @@ public class UploaderProtocolTests
         Assert.Equal(1, itemsEl.GetArrayLength());
         Assert.Equal(99UL, itemsEl[0].GetProperty("id").GetUInt64());
     }
+
+    [Fact]
+    public void Parse_Describe_ReadsValues()
+    {
+        CliCommand command = CommandLine.Parse(["describe", "--id", "11", "--description-file", "desc.txt", "--timeout-minutes", "5"]);
+
+        Assert.Equal(new DescribeCommand(11UL, "desc.txt", TimeSpan.FromMinutes(5)), command);
+    }
+
+    [Fact]
+    public void Serialize_DescribeOutcome_UsesCamelCaseContract()
+        => Assert.Equal(
+            """{"ok":true,"itemId":"11","descriptionUpdated":true,"needsLegalAgreement":false,"error":null}""",
+            ResultJson.Serialize(new DescribeOutcome(true, "11", true, false, null)));
 
     [Fact]
     public void Serialize_CollectionOutcome_UsesCamelCaseContract()
