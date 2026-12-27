@@ -63,6 +63,14 @@ public sealed record CollectionOutcome(
     bool DescriptionUpdated,
     string? Error);
 
+/// <summary>The JSON result of a describe command.</summary>
+public sealed record DescribeOutcome(
+    bool Ok,
+    string ItemId,
+    bool DescriptionUpdated,
+    bool NeedsLegalAgreement,
+    string? Error);
+
 /// <summary>The JSON result of a usage error or unexpected failure.</summary>
 public sealed record ErrorOutcome(bool Ok, string Error);
 
@@ -76,6 +84,8 @@ public static class ResultJson
     public static string Serialize(CheckOutcome outcome) => JsonSerializer.Serialize(outcome, JsonOptions);
 
     public static string Serialize(CollectionOutcome outcome) => JsonSerializer.Serialize(outcome, JsonOptions);
+
+    public static string Serialize(DescribeOutcome outcome) => JsonSerializer.Serialize(outcome, JsonOptions);
 
     public static string Serialize(ErrorOutcome outcome) => JsonSerializer.Serialize(outcome, JsonOptions);
 }
@@ -96,6 +106,9 @@ public sealed record CollectionCommand(
     string? DescriptionFile,
     TimeSpan Timeout) : CliCommand;
 
+/// <summary>Replace only the description of one mod item.</summary>
+public sealed record DescribeCommand(ulong ItemId, string DescriptionFile, TimeSpan Timeout) : CliCommand;
+
 /// <summary>Invalid command-line arguments.</summary>
 public sealed record UsageErrorCommand(string Message) : CliCommand;
 
@@ -105,7 +118,7 @@ public static class CommandLine
     public const double DefaultTimeoutMinutes = 60;
 
     private const string UsageText =
-        "usage: BaroWorkshopUpload check [--item ID ...] | publish --job JOB.json | collection --id ID [--add ID ...] [--description-file PATH] [--timeout-minutes N]";
+        "usage: BaroWorkshopUpload check [--item ID ...] | publish --job JOB.json | collection --id ID [--add ID ...] [--description-file PATH] | describe --id ID --description-file PATH [--timeout-minutes N]";
 
     public static CliCommand Parse(string[] args)
     {
@@ -120,6 +133,7 @@ public static class CommandLine
             "check" => ParseCheck(args),
             "publish" => ParsePublish(args),
             "collection" => ParseCollection(args),
+            "describe" => ParseDescribe(args),
             _ => new UsageErrorCommand(UsageText),
         };
     }
@@ -310,6 +324,15 @@ public static class CommandLine
         }
 
         return new CollectionCommand(collectionId.Value, addIds, descriptionFile, timeout);
+    }
+
+    private static CliCommand ParseDescribe(string[] args)
+    {
+        // The same options as collection, without --add and with the description file required.
+        CliCommand parsed = args.Contains("--add", StringComparer.Ordinal) ? new UsageErrorCommand(UsageText) : ParseCollection(args);
+        return parsed is CollectionCommand { DescriptionFile: string file } command
+            ? new DescribeCommand(command.CollectionId, file, command.Timeout)
+            : parsed;
     }
 
     private static bool TryParseWorkshopId(string text, out ulong id)

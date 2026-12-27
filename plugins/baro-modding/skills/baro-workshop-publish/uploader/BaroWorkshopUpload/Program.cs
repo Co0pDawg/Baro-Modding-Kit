@@ -7,6 +7,7 @@ namespace BaroWorkshopUpload;
 /// BaroWorkshopUpload check [--item ID ...] [--timeout-minutes N]
 /// BaroWorkshopUpload publish --job JOB.json [--timeout-minutes N]
 /// BaroWorkshopUpload collection --id ID [--add ID ...] [--description-file PATH] [--timeout-minutes N]
+/// BaroWorkshopUpload describe --id ID --description-file PATH [--timeout-minutes N]
 /// Prints one JSON result line on stdout; everything for people goes to stderr.
 /// Exit codes: 0 OK, 1 Steam or file failure, 2 usage or invalid job.
 /// </summary>
@@ -17,6 +18,7 @@ internal static class Program
         CheckCommand check => Check(check),
         PublishCommand publish => Publish(publish.JobPath, publish.Timeout),
         CollectionCommand collection => Collection(collection),
+        DescribeCommand describe => Describe(describe),
         UsageErrorCommand error => Usage(error.Message),
         _ => Usage("unknown command"),
     };
@@ -49,6 +51,22 @@ internal static class Program
         try
         {
             CollectionOutcome outcome = CollectionUpdater.Run(command, () => SteamWorkshop.Start(command.Timeout), Console.Error);
+            Console.Out.WriteLine(ResultJson.Serialize(outcome));
+            return outcome.Ok ? 0 : 1;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or BadImageFormatException)
+        {
+            Console.Error.WriteLine($"error: {ex.Message}");
+            Console.Out.WriteLine(ResultJson.Serialize(new ErrorOutcome(false, ex.Message)));
+            return 1;
+        }
+    }
+
+    private static int Describe(DescribeCommand command)
+    {
+        try
+        {
+            DescribeOutcome outcome = DescriptionUpdater.Run(command, () => SteamWorkshop.Start(command.Timeout), Console.Error);
             Console.Out.WriteLine(ResultJson.Serialize(outcome));
             return outcome.Ok ? 0 : 1;
         }

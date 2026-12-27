@@ -56,8 +56,10 @@ def normalize_description(text: str) -> str:
     return "\n".join(line.rstrip() for line in lines).strip("\n")
 
 
-def read_description_file(path: Path) -> tuple[str | None, int, str | None]:
-    """Read and validate a collection description file against Steam's strict UTF-8 and byte limit.
+def read_description_file(
+    path: Path, max_bytes: int = publish.MAX_DESCRIPTION_BYTES
+) -> tuple[str | None, int, str | None]:
+    """Read and validate a description file against Steam's strict UTF-8 and byte limit.
 
     Returns (text, byte_count, error). When error is not None, text is None.
     """
@@ -71,11 +73,11 @@ def read_description_file(path: Path) -> tuple[str | None, int, str | None]:
         return None, len(raw), f"{path} is not UTF-8 (save it as UTF-8)"
     if not text.strip():
         return None, len(raw), f"{path} is empty"
-    if len(raw) > publish.MAX_DESCRIPTION_BYTES:
+    if len(raw) > max_bytes:
         return (
             None,
             len(raw),
-            f"{path} is {len(raw)} bytes (CRLF counted); Steam allows {publish.MAX_DESCRIPTION_BYTES}",
+            f"{path} is {len(raw)} bytes (CRLF counted); Steam allows {max_bytes}",
         )
     return text, len(raw), None
 
